@@ -173,7 +173,7 @@ jobs:
   # ---------------------------------------------------------------------------
   publish-github-release:
     name: Create GitHub Release
-    needs: build-binaries
+    needs: [build-binaries, verify-python-wheels, stage-and-verify-npm]
     if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -190,18 +190,30 @@ jobs:
           output-file: release-assets/chronostrace-sbom.cdx.json
           upload-artifact: false
 
-      - name: Download all release archives
+      - name: Download all CLI release archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-archive-*
           path: release-assets
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS manifest
+      - name: Download all Python wheels
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: python-wheels-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download verified npm SDK tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-release-tarballs
+          path: release-assets
+
+      - name: Generate unified SHA256SUMS manifest across all release assets
         working-directory: release-assets
         run: |
-          shasum -a 256 chronostrace-sbom.cdx.json > chronostrace-sbom.cdx.json.sha256
-          cat *.sha256 | sort -k2 > SHA256SUMS
+          shasum -a 256 *.tar.gz *.zip *.whl *.tgz chronostrace-sbom.cdx.json | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish GitHub Release
@@ -211,6 +223,8 @@ jobs:
           files: |
             release-assets/*.tar.gz
             release-assets/*.zip
+            release-assets/*.whl
+            release-assets/*.tgz
             release-assets/*.cdx.json
             release-assets/*.sha256
             release-assets/SHA256SUMS
@@ -297,7 +311,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI (OIDC Trusted Publisher)
     needs: [build-python-wheels, verify-python-wheels]
-    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true' && vars.ENABLE_PYPI_PUBLISH == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -400,7 +414,22 @@ jobs:
             (cd "${STAGE_DIR}" && npm pack --dry-run)
           done
 
-          # Stage root package with synced version and matching optionalDependencies versions
+          # Pack standalone root SDK tarball for GitHub Release distribution (no unpublished npm optionalDeps)
+          mkdir -p ../../npm-release-tarballs ../../staged-npm/github-root
+          cp -R dist package.json ../../LICENSE ../../README.md ../../staged-npm/github-root/
+          node -e '
+            const fs = require("fs");
+            const version = process.argv[1];
+            const pkgPath = "../../staged-npm/github-root/package.json";
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            pkg.version = version;
+            delete pkg.chronostrace;
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+          ' "${CLEAN_VERSION}"
+          (cd ../../staged-npm/github-root && npm pack --pack-destination ../../npm-release-tarballs)
+          rm -rf ../../staged-npm/github-root
+
+          # Stage root package with synced version and matching optionalDependencies for npm registry publishing
           mkdir -p ../../staged-npm/root
           cp -R dist package.json ../../LICENSE ../../README.md ../../staged-npm/root/
           node -e '
@@ -424,10 +453,16 @@ jobs:
           name: staged-npm-packages
           path: staged-npm
 
+      - name: Upload GitHub Release npm tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-release-tarballs
+          path: npm-release-tarballs/*.tgz
+
   publish-npm:
     name: Publish @chronostrace/test to npm
     needs: [stage-and-verify-npm]
-    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true' && vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write

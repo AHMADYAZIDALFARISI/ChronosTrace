@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "chronostrace-chaos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "chronostrace-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "chronostrace-chaos",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "chronostrace-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "proptest",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "chronostrace-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "chronostrace-chaos",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "chronostrace-scrub"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "regex",

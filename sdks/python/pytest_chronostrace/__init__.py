@@ -3,4 +3,4 @@
 from .plugin import ChronosTraceContext, resolve_chronostrace_binary
 
 __all__ = ["ChronosTraceContext", "resolve_chronostrace_binary", "__version__"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

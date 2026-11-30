@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
 ### Security
 - Replaced `reqwest` default `native-tls` / OpenSSL stack with pure-Rust `rustls-tls` (`default-features = false`) and added `deny.toml` bans for `openssl-sys` and `native-tls`.
 - Enforced loopback-only `--bind` by default on `chronostrace replay` (requiring explicit `--allow-non-loopback` to expose non-loopback sockets) and added loopback `Host`-header DNS-rebinding defense plus a 32 MiB request body cap.
