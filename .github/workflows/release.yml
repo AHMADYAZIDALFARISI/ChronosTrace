@@ -191,21 +191,21 @@ jobs:
           upload-artifact: false
 
       - name: Download all CLI release archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-archive-*
           path: release-assets
           merge-multiple: true
 
       - name: Download all Python wheels
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: python-wheels-*
           path: release-assets
           merge-multiple: true
 
       - name: Download verified npm SDK tarball
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-release-tarballs
           path: release-assets
@@ -296,7 +296,7 @@ jobs:
           python-version: "3.12"
 
       - name: Download Linux x86_64 wheel
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-wheels-ubuntu-latest-x86_64
           path: wheelhouse
@@ -320,7 +320,7 @@ jobs:
       url: https://pypi.org/p/pytest-chronostrace
     steps:
       - name: Download all built wheels
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: python-wheels-*
           path: dist
@@ -353,7 +353,7 @@ jobs:
           cache-dependency-path: sdks/typescript/package-lock.json
 
       - name: Download all raw platform binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: raw-bin-*
           path: npm-binaries
@@ -477,7 +477,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Download staged npm packages
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: staged-npm-packages
           path: staged-npm
