@@ -1,50 +1,115 @@
+//! Loopback HTTP record/replay proxy, incremental SSE recorder, and MCP
+//! JSON-RPC 2.0 `stdio` wrapper for ChronosTrace.
+
 pub mod http_record;
 pub mod mcp_stdio;
 
 use axum::{
     body::Body,
-    extract::State,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
     Json, Router,
 };
 use chronostrace_chaos::{ChaosEngine, ChaosOutcome};
+use chronostrace_core::diff::strip_jsonrpc_id;
 use chronostrace_core::{Cassette, InteractionKind, MatchResult};
 use chronostrace_scrub::SecretScrubber;
 use futures_util::{stream, StreamExt};
 use http_record::{
-    collect_forwardable_headers, collect_safe_response_headers, scrub_sse_event,
-    send_upstream_request, serialize_sse_events, sse_chunks_from_payload, sse_events_from_payload,
-    sse_marker_payload_v2, SseParser,
+    collect_forwardable_headers, collect_safe_response_headers,
+    collect_scrubbed_safe_response_headers, is_json_content_type, is_safe_response_header,
+    is_sse_content_type, scrub_sse_event, send_upstream_request, serialize_sse_events,
+    serialize_sse_v1_chunks, sse_chunks_from_payload, sse_events_from_payload,
+    sse_marker_payload_v2, SseParser, MAX_SSE_EVENTS,
 };
+use mcp_stdio::{extract_mcp_matching_features, inject_jsonrpc_id};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+/// Maximum incoming HTTP JSON request body size accepted by the proxy (32 MiB).
+pub const MAX_PROXY_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum upstream HTTP response body buffered by record mode (32 MiB).
+pub const MAX_UPSTREAM_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum distinct `X-ChronosTrace-Session` entries tracked concurrently.
+pub const MAX_TRACKED_SESSIONS: usize = 4_096;
+
+/// Maximum byte length of a `X-ChronosTrace-Session` header value.
+const MAX_SESSION_KEY_LEN: usize = 256;
+
+/// Default upstream TCP connect timeout for HTTP record mode.
+pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default upstream idle read timeout for HTTP record mode (compatible with streaming SSE).
+pub const DEFAULT_UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Live upstream for HTTP record mode. Absent in replay mode.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct UpstreamTarget {
     pub base_url: String,
     pub client: reqwest::Client,
 }
 
 impl UpstreamTarget {
-    /// Validate the base URL and build the forwarding client. The client
-    /// connects directly (no environment proxies) and never follows
-    /// redirects, so the recorded response is exactly what the upstream
-    /// at this URL returned.
+    /// Validates `base_url` and builds the forwarding client with default
+    /// timeouts ([`DEFAULT_UPSTREAM_CONNECT_TIMEOUT`], [`DEFAULT_UPSTREAM_READ_TIMEOUT`]).
+    ///
+    /// Security controls:
+    /// - Permits only `http` or `https` schemes.
+    /// - Rejects embedded URL credentials (`user:pass@`), query strings, and fragments.
+    /// - Blocks cloud metadata and link-local hosts/IPs (IPv4 `169.254.0.0/16`,
+    ///   `100.100.100.200`, IPv6 `fe80::/10`, `fd00:ec2::254`, IPv4-mapped IPv6
+    ///   equivalents, and `metadata.google.internal`).
+    /// - Connects directly (`no_proxy`) and never follows redirects.
     pub fn new(base_url: &str) -> Result<Self, String> {
-        let trimmed = base_url.trim_end_matches('/');
+        Self::with_timeouts(
+            base_url,
+            DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
+            DEFAULT_UPSTREAM_READ_TIMEOUT,
+        )
+    }
+
+    /// Validates `base_url` and builds the forwarding client with explicit timeouts.
+    pub fn with_timeouts(
+        base_url: &str,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<Self, String> {
+        let trimmed = base_url.trim().trim_end_matches('/');
         let parsed =
             reqwest::Url::parse(trimmed).map_err(|e| format!("invalid upstream URL: {e}"))?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return Err("upstream URL must use http or https".into());
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(
+                "upstream URL must not contain embedded credentials (pass auth via headers)".into(),
+            );
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("upstream URL must not contain a query string or fragment".into());
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "upstream URL must include a host".to_string())?;
+        if is_blocked_upstream_host(host) {
+            return Err(format!(
+                "upstream host '{host}' is blocked (link-local or cloud metadata endpoint)"
+            ));
+        }
+
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -54,47 +119,162 @@ impl UpstreamTarget {
     }
 }
 
+/// Returns `true` if `host` points to a link-local or cloud metadata address.
+pub fn is_blocked_upstream_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return is_blocked_upstream_ip(ip);
+    }
+    false
+}
+
+fn is_blocked_upstream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4(mapped);
+            }
+            is_blocked_ipv6(v6)
+        }
+    }
+}
+
+fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
+    // 169.254.0.0/16 (RFC 3927 link-local, AWS/GCP/Azure IMDS) and 100.100.100.200 (Alibaba IMDS)
+    v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200)
+}
+
+fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    // fe80::/10 link-local or fd00:ec2::254 (AWS IPv6 IMDS)
+    (segs[0] & 0xffc0) == 0xfe80 || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+}
+
+/// Shared proxy state guarded behind a mutex.
+#[derive(Debug)]
 pub struct ProxyState {
     pub cassette: Cassette,
     pub current_parent_id: Option<String>,
-    /// Per-session DAG parents, keyed by the `X-ChronosTrace-Session`
-    /// header. Requests without the header use `current_parent_id`.
-    /// Without this, parallel clients sharing one proxy would advance a
-    /// single global parent pointer and corrupt each other's replays.
+    /// Per-session DAG parents, keyed by the `X-ChronosTrace-Session` header.
+    /// Requests without the header use `current_parent_id`.
     pub sessions: HashMap<String, Option<String>>,
     pub scrubber: SecretScrubber,
     pub chaos: Option<ChaosEngine>,
     pub upstream: Option<UpstreamTarget>,
-    /// One async lock per session (plus one for the default pointer).
-    /// Dispatch holds a session's lock for the whole interaction, so
-    /// same-session requests chain in arrival order even when one of
-    /// them is a streaming SSE record whose node is only written when
-    /// the stream ends. Different sessions never block each other.
+    /// Cancellation-safe, weak-referenced per-session async locks plus bounded
+    /// session eviction and per-session deterministic chaos stream tracking.
     pub session_locks: SessionLocks,
 }
 
-/// Per-session async locks, allocated lazily and shared by cloneable
-/// handle. The map itself is a plain std Mutex because entries are
-/// only created, never removed, and the critical section is trivial.
-#[derive(Default)]
+/// Per-session async locks using [`Weak`] references so idle sessions are
+/// automatically pruned and cannot leak memory under unbounded unique session IDs.
+///
+/// Also coordinates bounded FIFO eviction for `ProxyState::sessions` and
+/// independent deterministic [`ChaosEngine`] forks per session.
+#[derive(Debug, Default)]
 pub struct SessionLocks {
-    map: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    map: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    session_order: Mutex<VecDeque<String>>,
+    session_chaos: Mutex<HashMap<String, (chronostrace_chaos::ChaosProfile, ChaosEngine)>>,
 }
 
 impl SessionLocks {
-    pub fn lock_for(&self, session: &Option<String>) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    /// Acquires (or allocates) the async lock for `session`, automatically
+    /// pruning expired weak entries when the table grows.
+    pub fn lock_for(&self, session: &Option<String>) -> Arc<tokio::sync::Mutex<()>> {
         let key = session.clone().unwrap_or_default();
-        let mut map = self.map.lock().expect("SessionLocks mutex poisoned");
-        map.entry(key)
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        let mut map = lock_unpoisoned(&self.map);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= 128 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let arc = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key, Arc::downgrade(&arc));
+        arc
+    }
+
+    /// Returns the number of live (currently referenced) session locks.
+    pub fn live_lock_count(&self) -> usize {
+        let mut map = lock_unpoisoned(&self.map);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.len()
+    }
+
+    /// Records a session parent pointer in `sessions` while enforcing
+    /// [`MAX_TRACKED_SESSIONS`] via FIFO eviction.
+    fn record_session_parent(
+        &self,
+        sessions: &mut HashMap<String, Option<String>>,
+        key: String,
+        parent: Option<String>,
+    ) {
+        let is_new = !sessions.contains_key(&key);
+        sessions.insert(key.clone(), parent);
+        if is_new {
+            let mut order = lock_unpoisoned(&self.session_order);
+            order.push_back(key);
+            while sessions.len() > MAX_TRACKED_SESSIONS {
+                if let Some(oldest) = order.pop_front() {
+                    sessions.remove(&oldest);
+                    lock_unpoisoned(&self.session_chaos).remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Evaluates chaos for `session` using a per-session deterministic fork of
+    /// `root_chaos` so concurrent sessions never perturb each other's PRNG stream.
+    fn apply_chaos_for_session(
+        &self,
+        session: &Option<String>,
+        root_chaos: &mut Option<ChaosEngine>,
+        payload: &Value,
+    ) -> ChaosOutcome {
+        let Some(base_engine) = root_chaos.as_mut() else {
+            return ChaosOutcome::PassThrough(payload.clone());
+        };
+        let Some(session_key) = session else {
+            return base_engine.apply(payload);
+        };
+        let profile = base_engine.profile().clone();
+        let mut chaos_map = lock_unpoisoned(&self.session_chaos);
+        let entry = chaos_map.entry(session_key.clone()).or_insert_with(|| {
+            let forked = base_engine.fork_for_session(session_key);
+            (profile.clone(), forked)
+        });
+        if entry.0 != profile {
+            *entry = (profile.clone(), base_engine.fork_for_session(session_key));
+        }
+        entry.1.apply(payload)
     }
 }
 
-/// Supported HTTP routes, driving one generic dispatch. Adding a
-/// route means adding one row here, not a new handler. Only POST is
-/// served: GET routes, SSE GET streams, websockets, uploads, and batch
-/// APIs are explicitly unsupported (see README).
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::error!("Recovering from poisoned mutex in chronostrace-proxy");
+        poisoned.into_inner()
+    })
+}
+
+/// Supported HTTP routes, driving one generic dispatch. Only POST is served:
+/// GET routes, SSE GET streams, websockets, uploads, and batch APIs are
+/// explicitly unsupported.
 const HTTP_ROUTES: &[(&str, InteractionKind)] = &[
     ("/v1/chat/completions", InteractionKind::LlmCompletion),
     ("/v1/messages", InteractionKind::LlmCompletion),
@@ -103,23 +283,74 @@ const HTTP_ROUTES: &[(&str, InteractionKind)] = &[
     ("/mcp", InteractionKind::McpToolCall),
 ];
 
+/// Builds the proxy [`Router`] with loopback `Host`-header protection (DNS
+/// rebinding defense) and a 32 MiB JSON request body limit.
 pub fn build_router(state: Arc<Mutex<ProxyState>>) -> Router {
+    build_router_with_options(state, true)
+}
+
+/// Builds the proxy [`Router`], allowing callers bound intentionally to
+/// non-loopback interfaces (`--allow-non-loopback`) to opt out of loopback
+/// `Host`-header filtering.
+pub fn build_router_with_options(
+    state: Arc<Mutex<ProxyState>>,
+    enforce_loopback_host: bool,
+) -> Router {
     let mut router = Router::new();
     for (path, kind) in HTTP_ROUTES {
         let path = *path;
-        let kind = kind.clone();
+        let kind = *kind;
         router = router.route(
             path,
             post(
                 move |State(state): State<Arc<Mutex<ProxyState>>>,
                       headers: HeaderMap,
                       Json(payload): Json<Value>| async move {
+                    if enforce_loopback_host && !is_allowed_loopback_host(&headers) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": "CHRONOSTRACE_FORBIDDEN_HOST",
+                                "message": "Refusing non-loopback Host header on loopback proxy (DNS rebinding protection)"
+                            })),
+                        )
+                            .into_response();
+                    }
                     dispatch(state, kind, path, headers, payload).await
                 },
             ),
         );
     }
-    router.with_state(state)
+    router
+        .layer(DefaultBodyLimit::max(MAX_PROXY_REQUEST_BYTES))
+        .with_state(state)
+}
+
+fn is_allowed_loopback_host(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        // Direct unit calls / HTTP/1.0 without Host pass through.
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, _)) => ipv6,
+            None => return false,
+        }
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    let lower = host_only.to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
 }
 
 fn session_key(headers: &HeaderMap) -> Option<String> {
@@ -128,7 +359,18 @@ fn session_key(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(|s| {
+            if s.len() <= MAX_SESSION_KEY_LEN {
+                s.to_string()
+            } else {
+                // Truncate safely on a UTF-8 char boundary.
+                let mut end = MAX_SESSION_KEY_LEN;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s[..end].to_string()
+            }
+        })
 }
 
 async fn dispatch(
@@ -140,20 +382,17 @@ async fn dispatch(
 ) -> Response {
     let session = session_key(&headers);
     let forwarded_headers = collect_forwardable_headers(&headers);
-    let is_record = state
-        .lock()
-        .expect("ProxyState mutex poisoned")
-        .upstream
-        .is_some();
-    // Hold the session's lock for the whole interaction. For SSE record
-    // the guard moves into the pump task and is held until the stream's
-    // node is recorded, so same-session requests chain in arrival
-    // order. Different sessions never block each other.
-    let session_mutex = state
-        .lock()
-        .expect("ProxyState mutex poisoned")
-        .session_locks
-        .lock_for(&session);
+    let (is_record, session_mutex) = {
+        let guard = lock_unpoisoned(&state);
+        (
+            guard.upstream.is_some(),
+            guard.session_locks.lock_for(&session),
+        )
+    };
+    // Hold the session's lock for the whole interaction. For SSE record the
+    // guard moves into the pump task and is held until the stream's node is
+    // recorded, so same-session requests chain in arrival order. Different
+    // sessions never block each other.
     let guard = session_mutex.lock_owned().await;
     if is_record {
         record_interaction(
@@ -171,6 +410,7 @@ async fn dispatch(
     }
 }
 
+/// Replays a single HTTP LLM or MCP interaction from `state.cassette`.
 pub async fn process_interaction(
     state: Arc<Mutex<ProxyState>>,
     kind: InteractionKind,
@@ -181,6 +421,8 @@ pub async fn process_interaction(
         Miss(String),
         Sse(String),
         Replay {
+            node_id: String,
+            should_advance: bool,
             status: u16,
             headers: HeaderMap,
             payload: Value,
@@ -188,15 +430,22 @@ pub async fn process_interaction(
         },
     }
 
+    let incoming_mcp_id = if kind == InteractionKind::McpToolCall {
+        raw_request.get("id").cloned()
+    } else {
+        None
+    };
+
     let outcome = {
-        let mut guard = state.lock().expect("ProxyState mutex poisoned");
-        let scrubbed_req = guard.scrubber.scrub_json(&raw_request);
+        let mut guard = lock_unpoisoned(&state);
+        let normalized_req = if kind == InteractionKind::McpToolCall {
+            strip_jsonrpc_id(&raw_request)
+        } else {
+            raw_request
+        };
+        let scrubbed_req = guard.scrubber.scrub_json(&normalized_req);
+        let (prompt_text, structural_tools) = extract_features_for_kind(kind, &scrubbed_req);
 
-        let prompt_text = extract_prompt_text(&scrubbed_req);
-        let structural_tools = extract_structural_tools(&scrubbed_req);
-
-        // Resolve this request's DAG parent: the named session's pointer,
-        // or the shared default pointer when no session header was sent.
         let parent_id: Option<String> = match &session {
             Some(key) => guard.sessions.get(key).cloned().flatten(),
             None => guard.current_parent_id.clone(),
@@ -233,85 +482,96 @@ pub async fn process_interaction(
                         )
                     }
                 };
-                // SSE recordings stream back as event streams. Chaos fault
-                // injection applies to JSON payloads only and is skipped
-                // here so a mutated marker can never corrupt the stream.
-                // Version-2 recordings re-serialize with their fields;
-                // version-1 recordings (bare chunks) replay as data-only
-                // events, exactly as they were stored.
+                // SSE recordings stream back as event streams; chaos applies to
+                // JSON payloads only so a mutated marker cannot corrupt SSE.
                 let sse_text = sse_events_from_payload(&resp_payload)
                     .map(|events| serialize_sse_events(&events))
                     .or_else(|| {
-                        sse_chunks_from_payload(&resp_payload).map(|chunks| {
-                            chunks
-                                .iter()
-                                .map(|c| format!("data: {c}\n\n"))
-                                .collect::<String>()
-                        })
+                        sse_chunks_from_payload(&resp_payload)
+                            .map(|chunks| serialize_sse_v1_chunks(&chunks))
                     });
                 if let Some(text) = sse_text {
-                    match &session {
-                        Some(key) => {
-                            guard.sessions.insert(key.clone(), Some(node_id));
-                        }
-                        None => {
-                            guard.current_parent_id = Some(node_id);
-                        }
-                    }
+                    advance_parent_locked(&mut guard, &session, node_id);
                     Outcome::Sse(text)
                 } else {
-                    let chaos_res = guard
-                        .chaos
-                        .as_mut()
-                        .map(|c| c.apply(&resp_payload))
-                        .unwrap_or(ChaosOutcome::PassThrough(resp_payload));
-                    // Hanya majukan pointer parent DAG apabila fault tidak menggagalkan step dengan HTTP error
-                    if !matches!(chaos_res, ChaosOutcome::InjectedError { .. }) {
-                        match &session {
-                            Some(key) => {
-                                guard.sessions.insert(key.clone(), Some(node_id));
-                            }
-                            None => {
-                                guard.current_parent_id = Some(node_id);
-                            }
-                        }
-                    }
-                    // A recorded error status replays as that status;
-                    // nodes recorded before status capture replay as
-                    // 200. An injected chaos error replaces the recorded
-                    // response entirely (status, body, retry-after).
+                    let chaos_res = {
+                        let ProxyState {
+                            ref mut chaos,
+                            ref session_locks,
+                            ..
+                        } = *guard;
+                        session_locks.apply_chaos_for_session(&session, chaos, &resp_payload)
+                    };
+
+                    // Filter replayed headers through SAFE_RESPONSE_HEADERS so a
+                    // crafted cassette cannot inject Set-Cookie, Location, etc. (SEC-013).
                     let mut recorded_header_map = HeaderMap::new();
                     for (name, value) in &recorded_headers {
+                        if !is_safe_response_header(name) {
+                            continue;
+                        }
                         if let (Ok(header_name), Ok(header_value)) = (
-                            header::HeaderName::from_bytes(name.as_bytes()),
+                            HeaderName::from_bytes(name.as_bytes()),
                             HeaderValue::from_str(value),
                         ) {
                             recorded_header_map.insert(header_name, header_value);
                         }
                     }
-                    let (status, headers, payload, delay_ms) = match chaos_res {
+
+                    let (status, headers, mut payload, delay_ms, should_advance) = match chaos_res {
                         ChaosOutcome::PassThrough(payload)
                         | ChaosOutcome::MutatedPayload(payload) => {
-                            (recorded_status, recorded_header_map, payload, 0)
+                            (recorded_status, recorded_header_map, payload, 0, true)
                         }
                         ChaosOutcome::DelayThenPassThrough { delay_ms, payload } => {
-                            (recorded_status, recorded_header_map, payload, delay_ms)
+                            // Commit parent advance AFTER sleep so client cancellation
+                            // during a latency spike does not corrupt session state (CONC-002).
+                            (
+                                recorded_status,
+                                recorded_header_map,
+                                payload,
+                                delay_ms,
+                                true,
+                            )
                         }
                         ChaosOutcome::InjectedError {
                             status_code,
                             retry_after_secs,
                             body,
                         } => {
+                            // Preserve DAG parent pointer on injected errors so client
+                            // retries match the same node.
                             let mut injected_headers = HeaderMap::new();
                             if let Some(secs) = retry_after_secs {
                                 if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
                                     injected_headers.insert(header::RETRY_AFTER, val);
                                 }
                             }
-                            (status_code, injected_headers, body, 0)
+                            (status_code, injected_headers, body, 0, false)
                         }
                     };
+
+                    // Rehydrate incoming JSON-RPC `id` on HTTP MCP replay unless
+                    // the response is a corrupted-raw chaos marker.
+                    if kind == InteractionKind::McpToolCall {
+                        if let Some(ref req_id) = incoming_mcp_id {
+                            if payload.is_object()
+                                && payload.get("_chronostrace_corrupted_raw").is_none()
+                                && payload.get("error").and_then(|e| e.get("type")).is_none()
+                            {
+                                payload = inject_jsonrpc_id(payload, req_id);
+                            }
+                        }
+                    }
+
+                    // Advance synchronously only when there is no pre-response delay.
+                    if should_advance && delay_ms == 0 {
+                        advance_parent_locked(&mut guard, &session, node_id.clone());
+                    }
+
                     Outcome::Replay {
+                        node_id,
+                        should_advance: should_advance && delay_ms > 0,
                         status,
                         headers,
                         payload,
@@ -338,23 +598,39 @@ pub async fn process_interaction(
             .body(Body::from(text))
             .unwrap_or_else(|_| (StatusCode::OK, "stream error").into_response()),
         Outcome::Replay {
+            node_id,
+            should_advance,
             status,
             headers,
             payload,
             delay_ms,
         } => {
             if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let capped = delay_ms.min(60_000);
+                tokio::time::sleep(Duration::from_millis(capped)).await;
+                if should_advance {
+                    let mut guard = lock_unpoisoned(&state);
+                    advance_parent_locked(&mut guard, &session, node_id);
+                }
             }
             let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
-            if let Some(text) = payload.as_str() {
-                // String payloads are text bodies (recorded non-JSON
-                // error bodies), not JSON strings.
-                let mut headers = headers;
-                if !headers.contains_key(header::CONTENT_TYPE) {
-                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            let recorded_ct = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if payload.is_null() && matches!(status, 202 | 204) {
+                (status_code, headers, Body::empty()).into_response()
+            } else if let Some(text) = payload.as_str() {
+                if !recorded_ct.is_empty() && is_json_content_type(recorded_ct) {
+                    (status_code, headers, Json(payload)).into_response()
+                } else {
+                    let mut headers = headers;
+                    if !headers.contains_key(header::CONTENT_TYPE) {
+                        headers
+                            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+                    }
+                    (status_code, headers, Body::from(text.to_string())).into_response()
                 }
-                (status_code, headers, Body::from(text.to_string())).into_response()
             } else {
                 (status_code, headers, Json(payload)).into_response()
             }
@@ -362,19 +638,25 @@ pub async fn process_interaction(
     }
 }
 
-/// Record-mode counterpart of [`process_interaction`]: forward the
-/// ORIGINAL request to the configured upstream, store the scrubbed
-/// request/response as a new cassette node, and return the upstream
-/// response to the client verbatim. Error responses are passed through
-/// but never recorded: replay serves recorded nodes with 200, so
-/// recording an error would replay it as a success.
-///
-/// The original-vs-scrubbed split is deliberate. Scrubbing before
-/// forwarding used to break upstreams that authenticate from the body
-/// and altered prompt text before the upstream ever saw it. Matching
-/// still works because replay scrubs incoming requests before matching,
-/// so both sides compare the same canonical scrubbed form — while the
-/// stored node never contains a raw credential.
+fn advance_parent_locked(guard: &mut ProxyState, session: &Option<String>, node_id: String) {
+    match session {
+        Some(key) => {
+            let ProxyState {
+                ref mut sessions,
+                ref session_locks,
+                ..
+            } = *guard;
+            session_locks.record_session_parent(sessions, key.clone(), Some(node_id));
+        }
+        None => {
+            guard.current_parent_id = Some(node_id);
+        }
+    }
+}
+
+/// Record-mode counterpart of [`process_interaction`]: forwards the ORIGINAL
+/// request to the configured upstream, stores the scrubbed request/response as
+/// a new cassette node, and returns the upstream response to the client verbatim.
 pub async fn record_interaction(
     state: Arc<Mutex<ProxyState>>,
     kind: InteractionKind,
@@ -385,7 +667,7 @@ pub async fn record_interaction(
     session_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Response {
     let (base_url, client) = {
-        let guard = state.lock().expect("ProxyState mutex poisoned");
+        let guard = lock_unpoisoned(&state);
         match &guard.upstream {
             Some(up) => (up.base_url.clone(), up.client.clone()),
             None => {
@@ -401,13 +683,14 @@ pub async fn record_interaction(
         }
     };
 
-    // The stored node is a separate scrubbed copy of the original. Its
-    // prompt/structural features are derived from the scrubbed copy, so
-    // replay (which scrubs incoming requests before matching) compares
-    // identical canonical forms. Nothing unscrubbed is ever stored.
     let (scrubbed_req, parent_id) = {
-        let guard = state.lock().expect("ProxyState mutex poisoned");
-        let scrubbed = guard.scrubber.scrub_json(&raw_request);
+        let guard = lock_unpoisoned(&state);
+        let to_store = if kind == InteractionKind::McpToolCall {
+            strip_jsonrpc_id(&raw_request)
+        } else {
+            raw_request.clone()
+        };
+        let scrubbed = guard.scrubber.scrub_json(&to_store);
         let parent = match &session {
             Some(key) => guard.sessions.get(key).cloned().flatten(),
             None => guard.current_parent_id.clone(),
@@ -432,30 +715,47 @@ pub async fn record_interaction(
                     .into_response();
             }
         };
+
     let status = upstream.status();
-    let content_type = upstream
-        .headers()
+    let upstream_headers = upstream.headers().clone();
+    let content_type = upstream_headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+
     if !status.is_success() {
-        // Error responses are recorded like successes (status, safe
-        // headers, body) so replay reproduces the failure instead of
-        // turning it into a 200. The client still sees the upstream
-        // response verbatim.
-        let safe_headers = collect_safe_response_headers(upstream.headers());
-        let body = upstream.bytes().await.unwrap_or_default();
-        let payload = if content_type.contains("application/json") {
-            match serde_json::from_slice::<Value>(&body) {
-                Ok(value) => {
-                    let guard = state.lock().expect("ProxyState mutex poisoned");
-                    guard.scrubber.scrub_json(&value)
-                }
-                Err(_) => Value::String(String::from_utf8_lossy(&body).into_owned()),
+        let body = match read_bounded_body(upstream, MAX_UPSTREAM_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(message) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "CHRONOSTRACE_UPSTREAM_ERROR",
+                        "message": message
+                    })),
+                )
+                    .into_response();
             }
-        } else {
-            Value::String(String::from_utf8_lossy(&body).into_owned())
+        };
+        let (safe_headers, payload) = {
+            let guard = lock_unpoisoned(&state);
+            let safe_h = collect_scrubbed_safe_response_headers(&upstream_headers, &guard.scrubber);
+            let scrubbed_payload = if is_json_content_type(&content_type) {
+                match serde_json::from_slice::<Value>(&body) {
+                    Ok(value) => guard.scrubber.scrub_json(&value),
+                    Err(_) => {
+                        // SEC-001: scrub malformed JSON error bodies before persisting.
+                        let text = String::from_utf8_lossy(&body);
+                        Value::String(guard.scrubber.scrub_str(&text))
+                    }
+                }
+            } else {
+                // SEC-001: scrub non-JSON (text/HTML) error bodies before persisting.
+                let text = String::from_utf8_lossy(&body);
+                Value::String(guard.scrubber.scrub_str(&text))
+            };
+            (safe_h, scrubbed_payload)
         };
         record_node_and_advance(
             &state,
@@ -468,14 +768,28 @@ pub async fn record_interaction(
             Some(status.as_u16()),
             Some(safe_headers),
         );
-        return Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, content_type)
+
+        let mut builder = Response::builder().status(status);
+        let live_safe = collect_safe_response_headers(&upstream_headers);
+        for (name, value) in &live_safe {
+            if !value.is_empty() {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+        }
+        if status.is_redirection() {
+            if let Some(loc) = upstream_headers
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                builder = builder.header(header::LOCATION, loc);
+            }
+        }
+        return builder
             .body(Body::from(body))
             .unwrap_or_else(|_| (status, "upstream error").into_response());
     }
 
-    if content_type.contains("text/event-stream") {
+    if is_sse_content_type(&content_type) {
         return stream_sse_record(
             state,
             session,
@@ -489,55 +803,104 @@ pub async fn record_interaction(
         .await;
     }
 
-    if content_type.contains("application/json") {
-        let body = match upstream.bytes().await {
+    // MCP Streamable HTTP notifications commonly return 202 Accepted or
+    // 204 No Content with an empty body (PROTO-002).
+    if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
+        let body = match read_bounded_body(upstream, MAX_UPSTREAM_BODY_BYTES).await {
             Ok(b) => b,
             Err(message) => {
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(json!({
                         "error": "CHRONOSTRACE_UPSTREAM_ERROR",
-                        "message": message.to_string()
+                        "message": message
                     })),
                 )
                     .into_response();
             }
         };
-        let raw_json: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => {
+        if body.is_empty() {
+            let safe_headers = {
+                let guard = lock_unpoisoned(&state);
+                collect_scrubbed_safe_response_headers(&upstream_headers, &guard.scrubber)
+            };
+            let stored_headers = if safe_headers.is_empty() {
+                None
+            } else {
+                Some(safe_headers)
+            };
+            record_node_and_advance(
+                &state,
+                &session,
+                &parent_id,
+                kind,
+                &scrubbed_req,
+                Value::Null,
+                started.elapsed().as_millis() as u64,
+                Some(status.as_u16()),
+                stored_headers,
+            );
+            let mut builder = Response::builder().status(status);
+            for (name, value) in collect_safe_response_headers(&upstream_headers) {
+                if !value.is_empty() {
+                    builder = builder.header(name.as_str(), value.as_str());
+                }
+            }
+            return builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| status.into_response());
+        }
+        // If 202 carried a JSON payload, record it as JSON; otherwise reject unsupported content.
+        if is_json_content_type(&content_type) {
+            return record_json_2xx_response(
+                &state,
+                &session,
+                &parent_id,
+                kind,
+                &scrubbed_req,
+                status,
+                &upstream_headers,
+                &content_type,
+                body,
+                started,
+            );
+        }
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": "CHRONOSTRACE_UPSTREAM_ERROR",
+                "message": "upstream 202/204 response carried non-JSON body; not recorded"
+            })),
+        )
+            .into_response();
+    }
+
+    if is_json_content_type(&content_type) {
+        let body = match read_bounded_body(upstream, MAX_UPSTREAM_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(message) => {
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(json!({
                         "error": "CHRONOSTRACE_UPSTREAM_ERROR",
-                        "message": "upstream claimed JSON but the body did not parse"
+                        "message": message
                     })),
                 )
                     .into_response();
             }
         };
-        let scrubbed_resp = {
-            let guard = state.lock().expect("ProxyState mutex poisoned");
-            guard.scrubber.scrub_json(&raw_json)
-        };
-        record_node_and_advance(
+        return record_json_2xx_response(
             &state,
             &session,
             &parent_id,
             kind,
             &scrubbed_req,
-            scrubbed_resp,
-            started.elapsed().as_millis() as u64,
-            None,
-            None,
+            status,
+            &upstream_headers,
+            &content_type,
+            body,
+            started,
         );
-        // The client sees the upstream body verbatim; only the stored
-        // copy is scrubbed.
-        return Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(Body::from(body))
-            .unwrap_or_else(|_| (status, Json(raw_json)).into_response());
     }
 
     (
@@ -550,13 +913,109 @@ pub async fn record_interaction(
         .into_response()
 }
 
-/// Stream an SSE record: pump upstream bytes to the client as they
-/// arrive while parsing events incrementally, and record the node only
-/// when the stream ends cleanly. A truncated stream (upstream error or
-/// client disconnect) records nothing and leaves the session parent
-/// untouched, because a partial stream must never replay as complete.
-/// The session guard moves into the pump task, so the next same-session
-/// request cannot read a stale parent while this stream is open.
+#[allow(clippy::too_many_arguments)]
+fn record_json_2xx_response(
+    state: &Arc<Mutex<ProxyState>>,
+    session: &Option<String>,
+    parent_id: &Option<String>,
+    kind: InteractionKind,
+    scrubbed_req: &Value,
+    status: StatusCode,
+    upstream_headers: &HeaderMap,
+    content_type: &str,
+    body: Vec<u8>,
+    started: Instant,
+) -> Response {
+    let raw_json: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": "CHRONOSTRACE_UPSTREAM_ERROR",
+                    "message": "upstream claimed JSON but the body did not parse"
+                })),
+            )
+                .into_response();
+        }
+    };
+    let (scrubbed_resp, stored_headers) = {
+        let guard = lock_unpoisoned(state);
+        let to_store = if kind == InteractionKind::McpToolCall {
+            strip_jsonrpc_id(&raw_json)
+        } else {
+            raw_json.clone()
+        };
+        let scrubbed = guard.scrubber.scrub_json(&to_store);
+        // Persist extra safe headers (e.g. mcp-session-id) when present on 2xx.
+        let safe_h = collect_scrubbed_safe_response_headers(upstream_headers, &guard.scrubber);
+        let has_extra = safe_h.keys().any(|k| k != "content-type");
+        (scrubbed, has_extra.then_some(safe_h))
+    };
+    let stored_status = if status == StatusCode::OK {
+        None
+    } else {
+        Some(status.as_u16())
+    };
+    record_node_and_advance(
+        state,
+        session,
+        parent_id,
+        kind,
+        scrubbed_req,
+        scrubbed_resp,
+        started.elapsed().as_millis() as u64,
+        stored_status,
+        stored_headers,
+    );
+    let mut builder = Response::builder().status(status);
+    let live_safe = collect_safe_response_headers(upstream_headers);
+    if !live_safe.contains_key("content-type") && !content_type.is_empty() {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    for (name, value) in &live_safe {
+        if !value.is_empty() {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+    }
+    builder
+        .body(Body::from(body))
+        .unwrap_or_else(|_| (status, Json(raw_json)).into_response())
+}
+
+async fn read_bounded_body(
+    upstream: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = upstream.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "upstream response body ({len} bytes) exceeds limit ({max_bytes} bytes)"
+            ));
+        }
+    }
+    let mut stream = upstream.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| e.without_url().to_string())?;
+        if out.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(format!(
+                "upstream response body exceeded maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+/// Streams an SSE record: pumps upstream bytes to the client as they arrive
+/// while parsing events incrementally, and records the node only when the
+/// stream ends cleanly with an active client.
+///
+/// - Client disconnect immediately cancels upstream reading via `tx.closed()`
+///   and releases `_session_guard` without recording a partial stream (`SSE-004`).
+/// - Upstream mid-stream error propagates a body stream error downstream so
+///   the client never mistakes a truncated stream for clean EOF (`SSE-003`).
 #[allow(clippy::too_many_arguments)]
 async fn stream_sse_record(
     state: Arc<Mutex<ProxyState>>,
@@ -577,39 +1036,60 @@ async fn stream_sse_record(
     let mut byte_stream = upstream.bytes_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
-        // Held until the node is recorded, so same-session requests
-        // chain in arrival order.
         let _session_guard = session_guard;
         let mut parser = SseParser::new();
         let mut events = Vec::new();
-        let mut errored = false;
-        while let Some(chunk) = byte_stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    events.extend(parser.feed(&bytes));
-                    if tx.send(Ok(bytes)).await.is_err() {
-                        // Client disconnected: stop, record nothing.
-                        return;
-                    }
+        let mut overflowed = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    // Client disconnected while waiting for upstream: abort immediately
+                    // and leave the cassette and session parent untouched.
+                    return;
                 }
-                Err(_) => {
-                    errored = true;
-                    break;
+                next = byte_stream.next() => {
+                    match next {
+                        Some(Ok(bytes)) => {
+                            if !overflowed {
+                                let parsed = parser.feed(&bytes);
+                                if parser.is_overflowed() || events.len().saturating_add(parsed.len()) > MAX_SSE_EVENTS {
+                                    overflowed = true;
+                                    events.clear();
+                                } else {
+                                    events.extend(parsed);
+                                }
+                            }
+                            if tx.send(Ok(bytes)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            // Propagate mid-stream transport failure downstream so the
+                            // client does not see a clean 200 OK EOF on a truncated stream.
+                            let _ = tx.send(Err(std::io::Error::other(e.without_url().to_string()))).await;
+                            return;
+                        }
+                        None => break,
+                    }
                 }
             }
         }
-        if errored {
-            // Truncated stream: the client saw a prefix, but a partial
-            // stream must never replay as complete. Record nothing and
-            // leave the session parent untouched.
+
+        if tx.is_closed() || overflowed || parser.is_overflowed() {
             return;
         }
         if let Some(event) = parser.finish() {
-            events.push(event);
+            if events.len() < MAX_SSE_EVENTS {
+                events.push(event);
+            } else {
+                return;
+            }
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let stored_events = {
-            let guard = state.lock().expect("ProxyState mutex poisoned");
+            let guard = lock_unpoisoned(&state);
             events
                 .iter()
                 .map(|e| scrub_sse_event(&guard.scrubber, e))
@@ -638,10 +1118,6 @@ async fn stream_sse_record(
         .unwrap_or_else(|_| (StatusCode::OK, "stream error").into_response())
 }
 
-/// Records one node and advances the session parent pointer. Kept as a
-/// flat 9-argument helper so the record/replay dispatch paths keep
-/// passing exactly what they have; grouping these into a struct would
-/// churn every caller for no behavior change.
 #[allow(clippy::too_many_arguments)]
 fn record_node_and_advance(
     state: &Arc<Mutex<ProxyState>>,
@@ -654,9 +1130,8 @@ fn record_node_and_advance(
     response_status: Option<u16>,
     response_headers: Option<BTreeMap<String, String>>,
 ) {
-    let mut guard = state.lock().expect("ProxyState mutex poisoned");
-    let prompt_text = extract_prompt_text(scrubbed_req);
-    let structural_tools = extract_structural_tools(scrubbed_req);
+    let mut guard = lock_unpoisoned(state);
+    let (prompt_text, structural_tools) = extract_features_for_kind(kind, scrubbed_req);
     let node_id = guard.cassette.record_node_full(
         parent_id.clone(),
         kind,
@@ -668,72 +1143,105 @@ fn record_node_and_advance(
         response_status,
         response_headers,
     );
-    match session {
-        Some(key) => {
-            guard.sessions.insert(key.clone(), Some(node_id));
-        }
-        None => {
-            guard.current_parent_id = Some(node_id);
-        }
+    advance_parent_locked(&mut guard, session, node_id);
+}
+
+fn extract_features_for_kind(kind: InteractionKind, scrubbed_req: &Value) -> (String, Value) {
+    if kind == InteractionKind::McpToolCall {
+        return extract_mcp_matching_features(scrubbed_req);
     }
+    (
+        extract_prompt_text(scrubbed_req),
+        extract_structural_tools(scrubbed_req),
+    )
+}
+
+fn extract_text_blocks(blocks: &[Value], include_input_text: bool) -> Vec<String> {
+    blocks
+        .iter()
+        .flat_map(|b| {
+            let block_type = b.get("type").and_then(|t| t.as_str());
+            if block_type == Some("text")
+                || (include_input_text && block_type == Some("input_text"))
+            {
+                b.get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            } else if block_type == Some("tool_result") {
+                match b.get("content") {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    Some(Value::Array(nested)) => extract_text_blocks(nested, include_input_text),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 fn extract_prompt_text(req: &Value) -> String {
     if let Some(messages) = req.get("messages").and_then(|m| m.as_array()) {
-        return messages
-            .iter()
-            .flat_map(|m| match m.get("content") {
-                Some(Value::String(s)) => vec![s.clone()],
-                // Anthropic content blocks: [{type: "text", text: ...}].
-                // Non-text blocks (images, tool use) carry no prompt text
-                // and are skipped.
-                Some(Value::Array(blocks)) => blocks
-                    .iter()
-                    .filter_map(|b| {
-                        if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-                            b.get("text").and_then(|t| t.as_str()).map(str::to_string)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut parts = Vec::new();
+        // Anthropic Messages API carries system prompts in a top-level `system` field.
+        if let Some(system) = req.get("system") {
+            match system {
+                Value::String(s) if !s.is_empty() => parts.push(s.clone()),
+                Value::Array(blocks) => parts.extend(extract_text_blocks(blocks, false)),
+                _ => {}
+            }
+        }
+        for m in messages {
+            match m.get("content") {
+                Some(Value::String(s)) => parts.push(s.clone()),
+                Some(Value::Array(blocks)) => parts.extend(extract_text_blocks(blocks, false)),
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
     }
-    // OpenAI Responses API: `input` is a string, or an array of strings
-    // and message items whose content blocks use `input_text` (or
-    // `text`) parts.
+    // OpenAI Responses API: top-level `instructions` + `input` (string or item array).
     if let Some(input) = req.get("input") {
+        let mut parts = Vec::new();
+        if let Some(instructions) = req.get("instructions").and_then(|v| v.as_str()) {
+            if !instructions.is_empty() {
+                parts.push(instructions.to_string());
+            }
+        }
         match input {
-            Value::String(s) => return s.clone(),
+            Value::String(s) => parts.push(s.clone()),
             Value::Array(items) => {
-                return items
-                    .iter()
-                    .flat_map(|item| match item {
-                        Value::String(s) => vec![s.clone()],
-                        Value::Object(_) => match item.get("content") {
-                            Some(Value::String(s)) => vec![s.clone()],
-                            Some(Value::Array(blocks)) => blocks
-                                .iter()
-                                .filter_map(|b| {
-                                    let t = b.get("type").and_then(|t| t.as_str());
-                                    if t == Some("input_text") || t == Some("text") {
-                                        b.get("text").and_then(|t| t.as_str()).map(str::to_string)
-                                    } else {
-                                        None
+                for item in items {
+                    match item {
+                        Value::String(s) => parts.push(s.clone()),
+                        Value::Object(_) => {
+                            if item.get("type").and_then(|t| t.as_str())
+                                == Some("function_call_output")
+                            {
+                                if let Some(output) = item.get("output").and_then(|o| o.as_str()) {
+                                    parts.push(output.to_string());
+                                }
+                            } else {
+                                match item.get("content") {
+                                    Some(Value::String(s)) => parts.push(s.clone()),
+                                    Some(Value::Array(blocks)) => {
+                                        parts.extend(extract_text_blocks(blocks, true));
                                     }
-                                })
-                                .collect(),
-                            _ => Vec::new(),
-                        },
-                        _ => Vec::new(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
+        }
+        if !parts.is_empty() {
+            return parts.join("\n");
         }
     }
     req.to_string()
@@ -755,7 +1263,6 @@ mod tests {
     use axum::extract::Path;
     use axum::response::sse::{Event, Sse};
     use chronostrace_chaos::{ChaosProfile, FaultKind};
-    use mcp_stdio::extract_mcp_matching_features;
 
     fn sample_proxy_state(chaos: Option<ChaosEngine>) -> Arc<Mutex<ProxyState>> {
         let mut cassette = Cassette::new("proxy_unit_test", 0.80);
@@ -869,7 +1376,7 @@ mod tests {
             headers.get(header::RETRY_AFTER).unwrap().to_str().unwrap(),
             "3"
         );
-        // Pointer parent tidak boleh maju jika request gagal karena HTTP 429 sehingga retry berikutnya tetap cocok
+        // Parent pointer must not advance when HTTP 429 fails the step so retries still match.
         assert!(state.lock().unwrap().current_parent_id.is_none());
     }
 
@@ -1724,9 +2231,20 @@ mod tests {
         }
         gate.notify_one();
         let mut rest = String::new();
+        let mut saw_stream_error = false;
         while let Some(chunk) = data_stream.next().await {
-            rest.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            match chunk {
+                Ok(bytes) => rest.push_str(&String::from_utf8_lossy(&bytes)),
+                Err(_) => {
+                    saw_stream_error = true;
+                    break;
+                }
+            }
         }
+        assert!(
+            saw_stream_error,
+            "mid-stream upstream failure must surface as a stream error, not clean EOF"
+        );
         assert!(!rest.contains("second"));
         let guard = state.lock().unwrap();
         assert!(guard.cassette.nodes.is_empty());
@@ -2442,5 +2960,312 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn proto001_http_mcp_distinguishes_methods_and_rehydrates_jsonrpc_id() {
+        let mut cassette = Cassette::new("http_mcp_methods", 0.80);
+        let req_tools =
+            strip_jsonrpc_id(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let (p, s) = extract_mcp_matching_features(&req_tools);
+        cassette.record_node(
+            None,
+            InteractionKind::McpToolCall,
+            &p,
+            &s,
+            req_tools,
+            json!({"result": {"tools": ["verify_order"]}}),
+            5,
+        );
+        let state = Arc::new(Mutex::new(ProxyState {
+            cassette,
+            current_parent_id: None,
+            sessions: HashMap::new(),
+            scrubber: SecretScrubber::new(),
+            chaos: None,
+            upstream: None,
+            session_locks: SessionLocks::default(),
+        }));
+
+        // Different method with omitted params must NOT collide with tools/list.
+        let (status, _, _) = response_json(
+            process_interaction(
+                state.clone(),
+                InteractionKind::McpToolCall,
+                None,
+                json!({"jsonrpc": "2.0", "id": 99, "method": "resources/list"}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+
+        // Matching method with a different JSON-RPC ID must match and rehydrate id=42.
+        let (status, _, body) = response_json(
+            process_interaction(
+                state,
+                InteractionKind::McpToolCall,
+                None,
+                json!({"jsonrpc": "2.0", "id": 42, "method": "tools/list"}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], 42);
+        assert_eq!(body["result"]["tools"][0], "verify_order");
+    }
+
+    #[tokio::test]
+    async fn proto002_mcp_202_accepted_and_sec001_text_error_scrubbing() {
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(|headers: HeaderMap, Json(_body): Json<Value>| async move {
+                    assert!(headers.contains_key("accept"));
+                    (
+                        StatusCode::ACCEPTED,
+                        [("mcp-session-id", "sess-mcp-42")],
+                        Body::empty(),
+                    )
+                }),
+            )
+            .route(
+                "/v1/secret-err",
+                post(|Json(_body): Json<Value>| async move {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [
+                            (header::CONTENT_TYPE, "text/plain"),
+                            (
+                                HeaderName::from_static("x-request-id"),
+                                "req-sk-proj-abcdefghijklmnopqrstuvwx",
+                            ),
+                        ],
+                        Body::from("Invalid API key sk-proj-abcdefghijklmnopqrstuvwx"),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let state = record_state(base);
+
+        // 202 Accepted empty body on /mcp
+        let mut h = HeaderMap::new();
+        h.insert(
+            "accept",
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        let resp = dispatch(
+            state.clone(),
+            InteractionKind::McpToolCall,
+            "/mcp",
+            h,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            resp.headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-mcp-42")
+        );
+
+        // Non-JSON error body & header scrubbing (SEC-001, SEC-006)
+        let resp = record_interaction(
+            state.clone(),
+            InteractionKind::LlmCompletion,
+            Some("err-sess".to_string()),
+            "/v1/secret-err",
+            vec![],
+            json!({"model": "gpt-4o", "messages": [{"content": "hi"}]}),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let guard = state.lock().unwrap();
+        let err_node = guard.cassette.nodes.last().unwrap();
+        let stored_body = err_node.response_payload.as_str().unwrap();
+        assert!(!stored_body.contains("sk-proj-"));
+        let stored_req_id = err_node
+            .response_headers
+            .as_ref()
+            .unwrap()
+            .get("x-request-id")
+            .unwrap();
+        assert!(!stored_req_id.contains("sk-proj-"));
+    }
+
+    #[test]
+    fn proto004_extract_prompt_text_includes_anthropic_system_and_responses_instructions() {
+        let ant = json!({
+            "model": "claude-sonnet-4-5",
+            "system": "Never approve refunds above $50.",
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+        let text = extract_prompt_text(&ant);
+        assert!(text.contains("Never approve refunds above $50."));
+        assert!(text.contains("Hello"));
+
+        let resp_api = json!({
+            "model": "gpt-5",
+            "instructions": "Be concise and safe.",
+            "input": "Check status"
+        });
+        let rtext = extract_prompt_text(&resp_api);
+        assert!(rtext.contains("Be concise and safe."));
+        assert!(rtext.contains("Check status"));
+    }
+
+    #[test]
+    fn sec010_upstream_target_rejects_ssrf_metadata_credentials_and_queries() {
+        for bad in [
+            "ftp://example.com",
+            "https://user:pass@api.openai.com",
+            "https://api.openai.com?foo=bar",
+            "https://api.openai.com#frag",
+            "http://169.254.169.254",
+            "http://169.254.170.2",
+            "http://100.100.100.200",
+            "http://[::ffff:169.254.169.254]",
+            "http://[fd00:ec2::254]",
+            "http://[fe80::1]",
+            "http://metadata.google.internal",
+        ] {
+            assert!(
+                UpstreamTarget::new(bad).is_err(),
+                "UpstreamTarget::new must reject {bad}"
+            );
+        }
+        assert!(UpstreamTarget::new("http://127.0.0.1:8000").is_ok());
+        assert!(UpstreamTarget::new("https://api.openai.com").is_ok());
+    }
+
+    #[tokio::test]
+    async fn sec009_and_sec013_loopback_host_guard_and_safe_replay_headers() {
+        let mut cassette = Cassette::new("hdr_filter", 0.80);
+        let req = json!({"model": "gpt-4o", "messages": [{"content": "hello"}]});
+        let mut forged_headers = BTreeMap::new();
+        forged_headers.insert("set-cookie".to_string(), "sid=evil".to_string());
+        forged_headers.insert("location".to_string(), "https://evil.example".to_string());
+        forged_headers.insert("retry-after".to_string(), "7".to_string());
+        cassette.record_node_full(
+            None,
+            InteractionKind::LlmCompletion,
+            "hello",
+            &Value::Null,
+            req.clone(),
+            json!({"ok": true}),
+            5,
+            Some(429),
+            Some(forged_headers),
+        );
+        let state = Arc::new(Mutex::new(ProxyState {
+            cassette,
+            current_parent_id: None,
+            sessions: HashMap::new(),
+            scrubber: SecretScrubber::new(),
+            chaos: None,
+            upstream: None,
+            session_locks: SessionLocks::default(),
+        }));
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // DNS rebinding Host header must be rejected with 403 Forbidden.
+        let reb = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header(header::HOST, "rebind.evil.example:8787")
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reb.status(), StatusCode::FORBIDDEN);
+
+        // Valid loopback Host replays safe headers only (drops set-cookie and location).
+        let ok = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            ok.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+        assert!(ok.headers().get(header::SET_COOKIE).is_none());
+        assert!(ok.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn conc001_and_conc002_session_locks_prune_and_latency_cancel_preserves_parent() {
+        let locks = SessionLocks::default();
+        for i in 0..500 {
+            let guard = locks.lock_for(&Some(format!("ephemeral-{i}")));
+            drop(guard);
+        }
+        assert_eq!(
+            locks.live_lock_count(),
+            0,
+            "dropped session locks must be pruned automatically"
+        );
+
+        // CONC-002: aborting a request during a LatencySpike sleep must NOT advance parent_id.
+        let state = sample_proxy_state(Some(ChaosEngine::new(ChaosProfile {
+            name: "slow_cancel".into(),
+            seed: 1,
+            probability: 1.0,
+            fault: FaultKind::LatencySpike { delay_ms: 500 },
+        })));
+        let req = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "system", "content": "You are a helpful financial refund agent. Verify order ORD-900 for $50."}],
+            "tools": [{"name": "verify_order"}]
+        });
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            process_interaction(
+                state.clone(),
+                InteractionKind::LlmCompletion,
+                Some("cancel-sess".to_string()),
+                req.clone(),
+            ),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "request must time out during latency spike"
+        );
+        assert!(
+            !state.lock().unwrap().sessions.contains_key("cancel-sess"),
+            "aborted latency request must not advance session parent pointer"
+        );
+
+        // Retry with chaos disabled succeeds on the same node.
+        state.lock().unwrap().chaos = None;
+        let (status, _, _) = response_json(
+            process_interaction(
+                state,
+                InteractionKind::LlmCompletion,
+                Some("cancel-sess".to_string()),
+                req,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

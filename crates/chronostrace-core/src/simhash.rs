@@ -1,4 +1,10 @@
-/// Computes a deterministic 64-bit SimHash fingerprint over 3-word shingles.
+//! Deterministic 64-bit SimHash fingerprinting over 3-word shingles.
+//!
+//! Used by Tier-3 semantic matching in `chronostrace-core` **only after**
+//! Tier-2 structural tool and safety-critical hash checks pass.
+
+/// Computes a deterministic 64-bit SimHash fingerprint over 3-word shingles
+/// (falling back to individual tokens when fewer than 3 tokens are present).
 pub fn compute_simhash(text: &str) -> u64 {
     let normalized = normalize_text(text);
     if normalized.is_empty() {
@@ -28,12 +34,23 @@ pub fn compute_simhash(text: &str) -> u64 {
     fingerprint
 }
 
+/// Counts normalized alphanumeric tokens in `text`.
+///
+/// Used by the matching engine to gate fuzzy SimHash matching on very short
+/// prompts where 64-bit SimHash has elevated tie-bias collision risk.
+pub fn normalized_token_count(text: &str) -> usize {
+    normalize_text(text).split_whitespace().count()
+}
+
+/// Computes normalized Hamming similarity in `[0.0, 1.0]` between two 64-bit SimHashes.
 pub fn simhash_similarity(hash_a: u64, hash_b: u64) -> f64 {
     let xor = hash_a ^ hash_b;
     let hamming_distance = xor.count_ones() as f64;
     1.0 - (hamming_distance / 64.0)
 }
 
+/// Normalizes text by lowercasing Unicode alphanumerics and replacing all
+/// non-alphanumeric characters with ASCII spaces.
 pub fn normalize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
@@ -58,6 +75,7 @@ fn accumulate_hash(bit_weights: &mut [i32; 64], hash: u64) {
     }
 }
 
+/// Deterministic 64-bit FNV-1a hash.
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
@@ -76,9 +94,6 @@ mod tests {
     #[test]
     fn minor_prompt_edit_preserves_high_similarity() {
         let p1 = "You are a helpful financial refund agent. Always verify the order_id in the database before issuing a refund.";
-        // Single-word edge change: the genuinely minor edit this assertion is about.
-        // (The previous pair also swapped "before" for "prior to", an insertion that
-        // shifts every later 3-word shingle and scored 0.671875 under this scheme.)
         let p2 = "We are a helpful financial refund agent. Always verify the order_id in the database before issuing a refund.";
         let unrelated =
             "Generate a SQL migration script for partitioning PostgreSQL telemetry tables.";

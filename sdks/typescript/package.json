@@ -1,35 +1,62 @@
 {
-    "name": "@chronostrace/test",
-
-
-
-
-    "version": "0.1.0",
-    "description": "Deterministic DAG replay and MCP chaos fault injection harness for Vitest, Jest, and Playwright",
-    "license": "Apache-2.0",
-    "type": "module",
-    "main": "./dist/index.cjs",
-    "module": "./dist/index.js",
-    "types": "./dist/index.d.ts",
-    "files": [
-       "dist"
-    ],
-    "scripts": {
-       "build": "tsup src/index.ts --format esm,cjs --dts",
-       "typecheck": "tsc --noEmit",
-       "test": "vitest run"
-    },
-    "optionalDependencies": {
-       "@chronostrace/cli-linux-x64-musl": "0.1.0",
-       "@chronostrace/cli-linux-arm64-musl": "0.1.0",
-       "@chronostrace/cli-darwin-x64": "0.1.0",
-       "@chronostrace/cli-darwin-arm64": "0.1.0",
-       "@chronostrace/cli-win32-x64-msvc": "0.1.0"
-    },
-    "devDependencies": {
-       "@types/node": "^22.0.0",
-       "tsup": "^8.2.0",
-       "typescript": "^5.5.0",
-       "vitest": "^2.0.0"
+  "name": "@chronostrace/test",
+  "version": "0.1.0",
+  "description": "Deterministic VCR replay, trajectory diffing, and seeded chaos fault injection harness for LLM and MCP workflows in Node.js and Vitest",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AHMADYAZIDALFARISI/ChronosTrace.git",
+    "directory": "sdks/typescript"
+  },
+  "homepage": "https://github.com/AHMADYAZIDALFARISI/ChronosTrace#readme",
+  "bugs": {
+    "url": "https://github.com/AHMADYAZIDALFARISI/ChronosTrace/issues"
+  },
+  "keywords": [
+    "llm",
+    "mcp",
+    "testing",
+    "vcr",
+    "replay",
+    "chaos-engineering",
+    "vitest",
+    "determinism"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
     }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --shims --clean",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "chronostrace": {
+    "platformPackages": [
+      "@chronostrace/cli-linux-x64-musl",
+      "@chronostrace/cli-linux-arm64-musl",
+      "@chronostrace/cli-darwin-x64",
+      "@chronostrace/cli-darwin-arm64",
+      "@chronostrace/cli-win32-x64-msvc"
+    ]
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsup": "^8.2.0",
+    "typescript": "^5.5.0",
+    "vitest": "^2.0.0"
+  }
 }

@@ -1,135 +1,71 @@
-# ChronosTrace Matching Benchmarks (Phase 11)
+# ChronosTrace Reproducible Benchmarks
 
-Reproducible measurements of `Cassette::match_request` latency for
-cassette sizes of 10, 100, 1,000, and 10,000 nodes. The benchmark lives
-in `crates/chronostrace-core/tests/benchmark_suite.rs` and runs as part
-of the normal test suite, including `cargo test --release`.
+All benchmarks live as normal Rust integration tests and run in `--release` mode without external services or proprietary fixtures. Pass `-- --nocapture` to print full percentile tables.
 
-## Method
+## Environment of Measured Run
 
-- **Cassette shape:** flat — every node shares `parent_id = None` and
-  the same tool set, and the queried node is the *last* node. That is
-  the worst case for the linear exact scan and a full fuzzy scan.
-- **Tier-1 (exact):** the query replays the target node's request
-  payload byte-for-byte, so the exact SHA-256 hash matches.
-- **Tier-2/3 (semantic SimHash):** the query keeps every
-  safety-critical value (order id, amount) and the tool set identical,
-  but changes only the first word of the system prompt (`Please` ->
-  `Kindly`). The exact hash therefore misses and the SimHash fuzzy
-  path must find the node.
-- **Timing:** only matching is timed; cassette construction is
-  excluded. 100 warmup iterations per case, then 1,000 timed
-  iterations per tier for 10–1,000 nodes and 500 for 10,000 nodes.
-- **Percentiles:** nearest-rank method on sorted per-query durations,
-  reported in microseconds (µs).
-- **Payload size:** byte length of the JSON serialization of the
-  whole cassette (not the YAML file size).
-- **Threshold:** similarity threshold 0.80. No performance threshold
-  is asserted — timings are machine-dependent. The test asserts only
-  correctness: the right node is returned, and the fuzzy similarity
-  meets the threshold.
+- **Date:** 2026-11-30
+- **Hardware:** AMD Ryzen 3 7320U (4 cores / 8 threads, consumer laptop)
+- **OS:** Windows 11 (`10.0.26200`, `x86_64-pc-windows-msvc`)
+- **Build Profile:** Cargo `release` (default optimization settings)
+- **Methodology:** Nearest-rank percentiles over sorted per-operation wall-clock durations after untimed warmup iterations. Numbers are single-host indicative measurements, not cross-hardware SLA guarantees — re-run on your target CI hardware for capacity decisions.
 
-## Results (measured 2026-11-02 12:25 WIB, after the `Cow` fuzzy-match optimization)
+## 1. Three-Tier Matching Latency (`chronostrace-core`)
 
-| Nodes | Payload (bytes) | Iters | Exact P50 (µs) | Exact P95 (µs) | Exact P99 (µs) | Fuzzy P50 (µs) | Fuzzy P95 (µs) | Fuzzy P99 (µs) | Fuzzy similarity |
-|------:|------------:|------:|------:|------:|------:|------:|------:|------:|------:|
-| 10 | 7,768 | 1,000 | 5.35 | 5.50 | 18.04 | 19.19 | 28.36 | 93.32 | 0.9688 |
-| 100 | 76,039 | 1,000 | 6.86 | 7.09 | 22.35 | 21.54 | 37.70 | 98.43 | 0.9531 |
-| 1,000 | 760,090 | 1,000 | 12.16 | 12.81 | 63.14 | 39.33 | 57.85 | 112.74 | 0.9375 |
-| 10,000 | 7,618,142 | 500 | 120.71 | 184.70 | 319.04 | 371.24 | 565.32 | 2,338.65 | 0.8906 |
+Worst-case flat DAG (all nodes share `parent_id = None` and identical tool schemas; target is the last node in the cassette; `similarity_threshold = 0.80`; 100 warmup iterations):
 
-Raw output of the benchmark test (release mode):
+| Nodes | Payload (bytes) | Iters | Exact P50 (µs) | Exact P95 (µs) | Exact P99 (µs) | Fuzzy P50 (µs) | Fuzzy P95 (µs) | Fuzzy P99 (µs) | Fuzzy Sim |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 7,768 | 1,000 | 4.90 | 5.50 | 7.70 | 40.10 | 59.10 | 87.60 | 0.9688 |
+| 100 | 76,039 | 1,000 | 4.60 | 4.80 | 5.60 | 67.70 | 120.60 | 267.90 | 0.9531 |
+| 1,000 | 760,090 | 1,000 | 12.10 | 15.20 | 101.60 | 74.30 | 115.20 | 375.90 | 0.9375 |
+| 10,000 | 7,618,142 | 500 | 204.20 | 649.40 | 792.40 | 1,060.60 | 2,411.80 | 2,859.20 | 0.8906 |
 
-```text
-ChronosTrace matching benchmark (Tier-1 exact vs Tier-2/3 SimHash)
-threshold=0.8, warmup=100 iters per case
-  nodes    payload_B  iters exact_P50_us exact_P95_us exact_P99_us fuzzy_P50_us fuzzy_P95_us fuzzy_P99_us fuzzy_sim
-     10         7768   1000         5.35         5.50        18.04        19.19        28.36        93.32   0.9688
-    100        76039   1000         6.86         7.09        22.35        21.54        37.70        98.43   0.9531
-   1000       760090   1000        12.16        12.81        63.14        39.33        57.85       112.74   0.9375
-  10000      7618142    500       120.71       184.70       319.04       371.24       565.32      2338.65   0.8906
-test benchmark_matching_latency ... ok
-```
+## 2. Core Primitives, Persistence & Graph Diff (`chronostrace-core`)
 
-## Before vs after the `Cow` optimization (fuzzy tier)
+| Operation | Iters | P50 (µs) | P95 (µs) | P99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| `canonical_json + sha256` | 2,000 | 7.40 | 11.80 | 17.60 |
+| `simhash_compute + compare` | 5,000 | 7.90 | 10.60 | 12.00 |
+| `cassette_save` (100 nodes, atomic YAML + fsync) | 20 | 9,640.00 | 12,728.20 | 12,802.50 |
+| `cassette_load` (100 nodes, YAML + DAG + integrity) | 20 | 8,416.60 | 13,566.20 | 21,431.70 |
+| `diff_cassettes` (100 flat nodes, 1 prompt edit) | 50 | 5,880.90 | 7,859.80 | 8,180.70 |
+| `cassette_save` (1,000 nodes, atomic YAML + fsync) | 5 | 39,389.70 | 43,570.00 | 43,570.00 |
+| `cassette_load` (1,000 nodes, YAML + DAG + integrity) | 5 | 79,277.10 | 92,639.30 | 92,639.30 |
+| `diff_cassettes` (1,000 flat nodes, 1 prompt edit) | 10 | 64,712.40 | 88,607.30 | 88,607.30 |
 
-Previous run: 2026-11-02 01:13 WIB, before the optimization. This
-run: 2026-11-02 12:25 WIB, after it. The optimization replaces the
-per-node `String` clone of each candidate's stored safety hash with
-a borrow (`Cow::Borrowed`, allocating only when the hash must be
-computed because it is empty).
+### Measured Algorithmic Fix Caught by This Benchmark
 
-| Nodes | Fuzzy P50 before (µs) | Fuzzy P50 after (µs) | Change | Fuzzy P99 before (µs) | Fuzzy P99 after (µs) |
-|------:|------:|------:|------:|------:|------:|
-| 10 | 17.51 | 19.19 | +9.6% | 28.26 | 93.32 |
-| 100 | 20.81 | 21.54 | +3.5% | 32.15 | 98.43 |
-| 1,000 | 51.04 | 39.33 | -22.9% | 68.72 | 112.74 |
-| 10,000 | 590.98 | 371.24 | -37.2% | 1,022.25 | 2,338.65 |
+During this initiative, adding `diff_cassettes` to `benchmark_suite.rs` revealed an `O(N²)` rehashing bottleneck in sibling alignment (recomputing SHA-256 and safety hashes inside pairwise comparison closures):
 
-## Reading the results
+- **`diff_cassettes` (100 flat nodes):** **172.41 ms** before -> **5.88 ms** after (**29.3× speedup**)
+- **`diff_cassettes` (1,000 flat nodes):** **>60,000 ms** (timed out) before -> **64.71 ms** after (**>900× speedup**, linear O(N) scaling)
 
-- Fuzzy P50 improved clearly at scale (1,000 nodes: -22.9%;
-  10,000 nodes: -37.2%), which is consistent with removing the
-  per-node allocation: the saving grows with the number of scanned
-  nodes. At 10–100 nodes the medians are roughly flat (within a few
-  percent), as expected — the fixed per-call costs dominate there.
-- Fuzzy P99 worsened in this run at every size. That must not be
-  read as a regression from the optimization: the exact tier, whose
-  code was not touched at all, also slowed in this run at every
-  size (for example exact P50 at 10,000 nodes moved from 93.44 µs
-  to 120.71 µs, and exact P99 from 148.61 µs to 319.04 µs). The
-  machine was simply noisier during this run. Tail percentiles
-  from single runs on a shared virtual machine are unreliable;
-  only the median-at-scale improvement is a signal worth quoting,
-  and even that should be confirmed with repeated runs before
-  being used for capacity decisions.
-- Both tiers stay well under 1 ms up to 1,000 nodes at P50/P95.
-  At 10,000 nodes, exact matching is sub-millisecond at P50
-  (120.71 µs) and fuzzy matching at P50 is 371.24 µs; the P99
-  tails in this run (up to 2,338.65 µs fuzzy) reflect the VM noise
-  described above, not a stable property of the code.
-- Fuzzy matching still costs more than exact matching. After the
-  optimization, the remaining gap comes from the extra per-node
-  comparisons (structural tool hash and safety-critical hash,
-  versus one hash for exact) plus the per-call SimHash and
-  safety-hash computation, not from cloning.
-- The fuzzy similarity column is unchanged from the previous run
-  (0.9688 at 10 nodes, 0.8906 at 10,000) because the prompts are
-  deterministic; similarity decreases with size only because the
-  target prompt's content differs per size (different order id
-  and amount tokens), not because of the node count itself. Every
-  measured similarity is above the 0.80 threshold.
-- Payload is unchanged by the optimization (7,618,142 bytes at
-  10,000 nodes, roughly 762 bytes per node in JSON form). The
-  optimization changes no serialized data, only how the stored
-  hash is borrowed during scanning.
-- Caveat: these numbers come from single runs on a shared virtual
-  machine. Treat them as indicative, not as guarantees. Re-run
-  the benchmark on your own hardware before quoting numbers for
-  capacity decisions.
+## 3. Secret Scrubbing Throughput (`chronostrace-scrub`)
 
-## Environment of the measured run
+692-byte realistic multi-message JSON payload containing URL credentials, OpenAI key, JWT, GitHub token, normal prose, and token usage counters (50 warmup, 500 timed iterations):
 
-- Date: 2026-11-02 12:25 WIB (post-`Cow` optimization run; previous
-  run 2026-11-02 01:13 WIB)
-- CPU: AMD EPYC 9D25 126-Core Processor (host model as reported by
-  the VM), 4 vCPUs visible to the guest
-- Memory: 8,124,908 kB (about 7.75 GiB) total
-- OS: Linux 7.0.0-39-generic, x86_64
-- Rust toolchain: rustc 1.99.1 (58cf8f9c3 2026-10-13),
-  cargo 1.99.1, host triple x86_64-unknown-linux-gnu
-- Build profile: `release` (default Cargo release settings)
+| Metric | Measured Value |
+| --- | --- |
+| P50 latency | **23.80 µs** |
+| P95 latency | **43.20 µs** |
+| P99 latency | **71.80 µs** |
+| Sustained throughput | **22.72 MiB/s** |
 
-## Reproduction
+## 4. Loopback HTTP Replay & SSE Streaming (`chronostrace-proxy`)
+
+Real TCP loopback (`127.0.0.1`) Axum server + `reqwest` client (20 warmup requests):
+
+| Benchmark | Workload | Measured Result |
+| --- | --- | --- |
+| Sequential HTTP replay (`POST /v1/chat/completions`) | 200 sequential requests | P50 **193.00 µs**, P95 **647.30 µs**, P99 **790.00 µs**, **3,940.5 req/s** |
+| Concurrent multi-session HTTP replay | 8 concurrent workers × 40 reqs (320 total) | **66.48 ms** elapsed, **4,813.4 req/s** |
+| Streaming `SseParser` (128-byte chunk splits) | 10,000 SSE events (777,780 bytes) | **10.45 ms** elapsed, **70.96 MiB/s** |
+
+## Reproduction Commands
 
 ```bash
-# Full benchmark table (stdout is captured by the test harness by
-# default, so pass --nocapture):
 cargo test --release -p chronostrace-core --test benchmark_suite -- --nocapture
-
-# The same test also runs inside the full workspace suite:
-cargo test --workspace --release
+cargo test --release -p chronostrace-scrub --test bench_scrub -- --nocapture
+cargo test --release -p chronostrace-proxy --test adversarial_and_perf -- --nocapture
 ```
-
-The benchmark test itself completed in 1.20 s in the measured run
-(compile time excluded).

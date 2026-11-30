@@ -14,12 +14,18 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 fn python_cmd() -> &'static str {
-    // Prefer python3; fall back to python where only that exists.
-    if Command::new("python3").arg("--version").output().is_ok() {
-        "python3"
-    } else {
-        "python"
+    // Check that the command actually exits 0 (on Windows, `python3` may be
+    // the Microsoft Store App Execution Alias which returns exit code 9009).
+    for candidate in ["python3", "python", "py"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return candidate;
+        }
     }
+    panic!("No working Python interpreter found on PATH (tried python3, python, py)");
 }
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -358,4 +364,63 @@ for line in sys.stdin:
         "the duplicate id must not produce a second node"
     );
     assert_eq!(nodes[0]["request_payload"]["params"]["name"], "first");
+}
+
+#[test]
+fn mcp001_piped_host_eof_drains_in_flight_response_and_records_node() {
+    let dir = tmp_dir("host_eof_drain");
+    let cassette = dir.join("drain.ctrace");
+    let script = write_child(
+        &dir,
+        "child.py",
+        r#"
+import sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    # Deliberate delay so host stdin closes BEFORE the child finishes replying.
+    time.sleep(0.15)
+    print(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": "drained-ok"}), flush=True)
+"#,
+    );
+    let mut h = Harness::spawn(&cassette, &script);
+    h.send(&req(
+        1,
+        "tools/call",
+        serde_json::json!({"name": "slow_tool"}),
+    ));
+    // Close host stdin immediately without waiting for the response first.
+    h.close_stdin();
+    let resp = h.recv();
+    assert_eq!(resp["id"], 1);
+    assert_eq!(resp["result"], "drained-ok");
+    let status = h.wait_exit();
+    assert!(status.success(), "piped HostEof drain must succeed");
+    let ct = read_cassette(&cassette);
+    let nodes = ct["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "in-flight node must be recorded on HostEof");
+    assert_eq!(nodes[0]["response_payload"]["result"], "drained-ok");
+}
+
+#[test]
+fn mcp003_clean_child_exit_with_open_stdin_exits_promptly() {
+    let dir = tmp_dir("clean_child_exit");
+    let cassette = dir.join("clean_exit.ctrace");
+    let script = write_child(
+        &dir,
+        "child.py",
+        r#"
+import sys
+sys.exit(0)
+"#,
+    );
+    let mut h = Harness::spawn(&cassette, &script);
+    // Deliberately keep host stdin OPEN; wrapper must still exit cleanly without hanging.
+    let status = h.wait_exit();
+    assert!(
+        status.success(),
+        "clean child exit with open host stdin must exit 0 promptly"
+    );
 }

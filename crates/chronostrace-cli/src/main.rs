@@ -2,12 +2,17 @@ mod diff_render;
 
 use chronostrace_chaos::{ChaosEngine, ChaosProfile, FaultKind};
 use chronostrace_core::diff::{diff_cassettes, TrajectoryDiffReport};
-use chronostrace_core::Cassette;
+use chronostrace_core::{compute_safety_critical_hash, sha256_canonical_json, Cassette};
+use chronostrace_proxy::http_record::{
+    scrub_sse_data, sse_chunks_from_payload, sse_events_from_payload,
+};
 use chronostrace_proxy::mcp_stdio::{run_mcp_stdio_wrapper, McpStdioConfig, McpWrapMode};
-use chronostrace_proxy::{build_router, ProxyState, SessionLocks, UpstreamTarget};
-use chronostrace_scrub::SecretScrubber;
+use chronostrace_proxy::{build_router_with_options, ProxyState, SessionLocks, UpstreamTarget};
+use chronostrace_scrub::{is_sensitive_key, SecretScrubber};
 use clap::{Parser, Subcommand, ValueEnum};
 use diff_render::{render_markdown_diff, render_terminal_diff};
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -36,9 +41,7 @@ enum WrapModeArg {
     Passthrough,
 }
 
-/// Chaos fault profiles, shared by `replay` (HTTP) and `mcp-wrap`
-/// (stdio frames). One profile per invocation; the engine is
-/// deterministic for a given seed.
+/// Chaos fault profiles, shared by `replay` (HTTP) and `mcp-wrap` (stdio frames).
 #[derive(Clone, ValueEnum, PartialEq, Eq)]
 enum ChaosProfileArg {
     #[value(name = "http-429")]
@@ -65,11 +68,8 @@ impl ChaosProfileArg {
     }
 }
 
-/// Chaos flags, flattened into both `replay` and `mcp-wrap` so the two
-/// transports expose exactly the same surface. `--chaos-delay-ms`,
-/// `--chaos-keep-ratio`, and `--chaos-field` are `Option` (not
-/// defaulted) so passing one with a profile it does not belong to is
-/// a hard error instead of a silently ignored value.
+/// Chaos flags, flattened into both `replay` and `mcp-wrap` so both transports
+/// expose an identical configuration surface.
 #[derive(clap::Args)]
 struct ChaosArgs {
     #[arg(long)]
@@ -86,16 +86,13 @@ struct ChaosArgs {
     chaos_keep_ratio: Option<f32>,
 }
 
-/// Custom redaction patterns, flattened into `replay`, `mcp-wrap`,
-/// and `verify`. Repeatable; an invalid regex is a hard CLI error,
-/// never silently ignored.
+/// Custom redaction patterns, flattened into `replay`, `mcp-wrap`, and `verify`.
 #[derive(clap::Args)]
 struct RedactArgs {
     #[arg(long)]
     redact_regex: Vec<String>,
 }
 
-/// Parse `--redact-regex` values, or fail fast on the first invalid one.
 fn parse_redact_patterns(args: &RedactArgs) -> Result<Vec<regex::Regex>, String> {
     let mut out = Vec::new();
     for pattern in &args.redact_regex {
@@ -107,11 +104,19 @@ fn parse_redact_patterns(args: &RedactArgs) -> Result<Vec<regex::Regex>, String>
     Ok(out)
 }
 
-/// The scrubber for a command: built-ins plus the caller's custom
-/// patterns.
 fn build_scrubber(args: &RedactArgs) -> Result<SecretScrubber, String> {
     Ok(SecretScrubber::new().with_extra_patterns(&parse_redact_patterns(args)?))
 }
+
+fn validate_similarity_threshold(threshold: f64) -> Result<f64, String> {
+    if !threshold.is_finite() || !(0.5..=1.0).contains(&threshold) {
+        return Err(format!(
+            "--similarity-threshold must be finite and between 0.5 and 1.0 (got {threshold})"
+        ));
+    }
+    Ok(threshold)
+}
+
 fn build_chaos(args: &ChaosArgs) -> Result<Option<ChaosEngine>, String> {
     let (profile, probability) = match (&args.chaos_profile, args.chaos_probability) {
         (None, None) => return Ok(None),
@@ -123,7 +128,7 @@ fn build_chaos(args: &ChaosArgs) -> Result<Option<ChaosEngine>, String> {
         }
         (Some(p), Some(prob)) => (p.clone(), prob),
     };
-    if !(0.0..=1.0).contains(&probability) {
+    if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(format!(
             "--chaos-probability must be between 0.0 and 1.0 (got {probability})"
         ));
@@ -138,9 +143,9 @@ fn build_chaos(args: &ChaosArgs) -> Result<Option<ChaosEngine>, String> {
         return Err("--chaos-field only applies to --chaos-profile drop-field".to_string());
     }
     if let Some(ratio) = args.chaos_keep_ratio {
-        if !(0.0..=1.0).contains(&ratio) || ratio == 0.0 {
+        if !ratio.is_finite() || !(0.1..=0.9).contains(&ratio) {
             return Err(format!(
-                "--chaos-keep-ratio must be between 0.0 (exclusive) and 1.0 (got {ratio})"
+                "--chaos-keep-ratio must be finite and between 0.1 and 0.9 (got {ratio})"
             ));
         }
     }
@@ -179,27 +184,36 @@ enum DiffFormatArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Start deterministic offline HTTP replay proxy (or live HTTP recorder) for LLM & MCP calls
     Replay {
         #[arg(short, long)]
         cassette: PathBuf,
         #[arg(short, long, default_value = "127.0.0.1:8787")]
         bind: String,
+        /// Explicitly allow binding outside loopback (e.g. 0.0.0.0).
+        /// WARNING: the proxy is unauthenticated; use only in isolated networks.
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback: bool,
+        /// Print `CHRONOSTRACE_LISTENING=http://<addr>` to stdout once bound
+        /// (used by SDKs with `--bind 127.0.0.1:0` to avoid ephemeral-port races).
+        #[arg(long, default_value_t = false)]
+        print_bind_addr: bool,
         #[command(flatten)]
         chaos: ChaosArgs,
         #[command(flatten)]
         redact: RedactArgs,
-        /// Replay recorded responses (default), or forward to a live
-        /// upstream and record the scrubbed traffic into the cassette.
+        /// Replay recorded responses (default), or forward to a live upstream
+        /// and record scrubbed traffic into the cassette.
         #[arg(short, long, value_enum, default_value_t = ReplayModeArg::Replay)]
         mode: ReplayModeArg,
         /// Upstream base URL for record mode, e.g. http://127.0.0.1:8000.
         #[arg(long)]
         upstream: Option<String>,
-        /// Similarity threshold for a cassette created fresh in record
-        /// mode (ignored when appending to an existing file).
+        /// Similarity threshold for a cassette created fresh in record mode.
         #[arg(long, default_value_t = 0.85)]
         similarity_threshold: f64,
     },
+    /// Wrap an MCP stdio server for recording, offline replay, or chaos injection
     McpWrap {
         #[arg(short, long)]
         cassette: PathBuf,
@@ -216,13 +230,12 @@ enum Commands {
         #[arg(last = true)]
         child_command: Vec<String>,
     },
+    /// Compare two .ctrace cassettes and detect trajectory regressions
     Diff {
         baseline: PathBuf,
         candidate: PathBuf,
         #[arg(short, long, value_enum, default_value_t = DiffFormatArg::Terminal)]
         format: DiffFormatArg,
-        // Optional-value bool: absent -> true, bare flag -> true,
-        // --fail-on-divergence=false -> false.
         #[arg(
             long,
             default_value_t = true,
@@ -232,16 +245,63 @@ enum Commands {
         )]
         fail_on_divergence: bool,
     },
+    /// Verify cassette DAG/hash integrity and scrub status (--rescan re-checks all payloads and headers)
     Verify {
         #[arg(short, long)]
         cassette: PathBuf,
-        /// Re-scan every stored payload with the scrubber and report any
-        /// secret-pattern or high-entropy hits that remain.
+        /// Re-scan every stored payload, SSE event, header, and identifier with
+        /// the scrubber and exit 2 if any hits remain.
         #[arg(long, default_value_t = false)]
         rescan: bool,
+        /// Exit with code 2 when `metadata.scrubbed` is false (recommended for CI gates).
+        #[arg(long, default_value_t = false)]
+        require_scrubbed: bool,
         #[command(flatten)]
         redact: RedactArgs,
     },
+}
+
+fn validate_bind_address(bind: &str, allow_non_loopback: bool) -> Result<(), String> {
+    if allow_non_loopback {
+        return Ok(());
+    }
+    if let Ok(addr) = bind.parse::<SocketAddr>() {
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "refusing to bind unauthenticated proxy to non-loopback address {addr}; pass --allow-non-loopback to opt in explicitly"
+            ));
+        }
+        return Ok(());
+    }
+    // Hostname form such as `localhost:8787`: reject obvious non-loopback hosts early.
+    let host = bind
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind)
+        .trim_matches(['[', ']']);
+    if !host.eq_ignore_ascii_case("localhost") && host != "127.0.0.1" && host != "::1" {
+        return Err(format!(
+            "refusing to bind unauthenticated proxy to non-loopback host '{host}'; pass --allow-non-loopback to opt in explicitly"
+        ));
+    }
+    Ok(())
+}
+
+/// Re-scrubs pre-existing nodes when appending to a cassette that was not
+/// previously marked scrubbed, preventing metadata laundering (`SEC-007`).
+fn rescrub_unscrubbed_cassette(cassette: &mut Cassette, scrubber: &SecretScrubber) {
+    if cassette.metadata.scrubbed || cassette.nodes.is_empty() {
+        return;
+    }
+    for node in &mut cassette.nodes {
+        node.request_payload = scrubber.scrub_json(&node.request_payload);
+        node.response_payload = scrubber.scrub_json(&node.response_payload);
+        if let Some(ref headers) = node.response_headers {
+            node.response_headers = Some(scrubber.scrub_headers(headers));
+        }
+        node.exact_request_hash = sha256_canonical_json(&node.request_payload);
+        node.safety_critical_hash = compute_safety_critical_hash(&node.request_payload);
+    }
 }
 
 #[tokio::main]
@@ -267,12 +327,17 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Replay {
             cassette,
             bind,
+            allow_non_loopback,
+            print_bind_addr,
             chaos,
             redact,
             mode,
             upstream,
             similarity_threshold,
         } => {
+            let similarity_threshold = validate_similarity_threshold(similarity_threshold)?;
+            validate_bind_address(&bind, allow_non_loopback)?;
+
             let is_record = matches!(mode, ReplayModeArg::Record);
             let upstream_target = if is_record {
                 let base = upstream.ok_or("record mode requires --upstream <base-url>")?;
@@ -281,7 +346,10 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 None
             };
 
-            let loaded = if cassette.exists() {
+            let chaos = build_chaos(&chaos).map_err(|e| format!("chaos config: {e}"))?;
+            let scrubber = build_scrubber(&redact).map_err(|e| format!("redact config: {e}"))?;
+
+            let mut loaded = if cassette.exists() {
                 Cassette::load_from_file(&cassette)?
             } else if is_record {
                 let stem = cassette
@@ -293,16 +361,15 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Err(format!("cassette not found: {}", cassette.display()).into());
             };
 
-            // In record mode, appending to an existing cassette continues
-            // the recorded trajectory from its last node.
+            if is_record {
+                rescrub_unscrubbed_cassette(&mut loaded, &scrubber);
+            }
+
             let initial_parent = if is_record {
                 loaded.nodes.last().map(|n| n.node_id.clone())
             } else {
                 None
             };
-
-            let chaos = build_chaos(&chaos).map_err(|e| format!("chaos config: {e}"))?;
-            let scrubber = build_scrubber(&redact).map_err(|e| format!("redact config: {e}"))?;
 
             let state = Arc::new(Mutex::new(ProxyState {
                 cassette: loaded,
@@ -315,9 +382,24 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }));
 
             let state_for_save = state.clone();
-            let app = build_router(state);
+            let app = build_router_with_options(state, !allow_non_loopback);
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             let actual_addr = listener.local_addr()?;
+            if !allow_non_loopback && !actual_addr.ip().is_loopback() {
+                return Err(format!(
+                    "resolved bind address {actual_addr} is non-loopback; pass --allow-non-loopback to opt in explicitly"
+                )
+                .into());
+            }
+            if allow_non_loopback && !actual_addr.ip().is_loopback() {
+                tracing::warn!(
+                    "ChronosTrace proxy bound to non-loopback address {actual_addr}; traffic is unauthenticated"
+                );
+            }
+            if print_bind_addr {
+                println!("CHRONOSTRACE_LISTENING=http://{actual_addr}");
+                let _ = std::io::stdout().flush();
+            }
             tracing::info!(
                 "ChronosTrace HTTP {} daemon listening on http://{actual_addr}",
                 if is_record { "record" } else { "replay" }
@@ -326,10 +408,9 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
             if is_record {
-                // Graceful shutdown is the save point: recorded nodes live
-                // in memory until Ctrl+C / SIGTERM, then the cassette is
-                // written once, atomically.
-                let mut guard = state_for_save.lock().expect("ProxyState mutex poisoned");
+                let mut guard = state_for_save
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let policy = guard.scrubber.policy_version();
                 let redactions = guard.scrubber.total_redactions();
                 guard.cassette.mark_scrubbed(policy, redactions);
@@ -352,6 +433,7 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             redact,
             child_command,
         } => {
+            let similarity_threshold = validate_similarity_threshold(similarity_threshold)?;
             let wrap_mode = match mode {
                 WrapModeArg::Record => McpWrapMode::Record,
                 WrapModeArg::Replay => McpWrapMode::Replay,
@@ -372,19 +454,19 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 child_command,
             };
 
-            // The wrapper returns Err for child-death, signal interrupt,
-            // and I/O failures. Do NOT propagate it with `?`: tokio's
-            // stdin blocking-read thread never finishes while the host
-            // keeps stdin open, and the runtime's shutdown waits for it,
-            // so a `?` return would hang the process after the error was
-            // already reported (reproduced: error printed, process alive
-            // 20 s+ until stdin closed). The cassette is already flushed
-            // and persisted and the child already reaped before the
-            // wrapper returns, so exiting directly here loses nothing.
+            // Tokio's blocking stdin thread can keep the runtime alive if the
+            // host leaves stdin open after the child exits cleanly or crashes
+            // (MCP-003). Flush stdio and exit directly on both outcomes once
+            // cassette persistence and child reaping are complete.
             match run_mcp_stdio_wrapper(cfg).await {
-                Ok(()) => Ok(ExitCode::SUCCESS),
+                Ok(()) => {
+                    let _ = std::io::stdout().flush();
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(0);
+                }
                 Err(e) => {
                     eprintln!("Error: {e:?}");
+                    let _ = std::io::stderr().flush();
                     std::process::exit(1);
                 }
             }
@@ -412,12 +494,10 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Verify {
             cassette,
             rescan,
+            require_scrubbed,
             redact,
         } => {
             let loaded = Cassette::load_from_file(&cassette)?;
-            // Validate custom patterns eagerly: an invalid regex is a
-            // hard error even when --rescan is off (the flag would
-            // otherwise be silently meaningless).
             let scrubber = build_scrubber(&redact).map_err(|e| format!("redact config: {e}"))?;
             println!(
                 "Verified cassette '{}' (v{}): {} DAG nodes, threshold >= {:.2}, scrub metadata flag={}",
@@ -427,20 +507,54 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 loaded.metadata.similarity_threshold,
                 loaded.metadata.scrubbed
             );
+            if !loaded.metadata.scrubbed {
+                if require_scrubbed {
+                    eprintln!(
+                        "Error: cassette '{}' has metadata.scrubbed=false (--require-scrubbed enabled).",
+                        loaded.cassette_id
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+                println!(
+                    "Warning: metadata.scrubbed is false; pass --require-scrubbed in CI to fail on unscrubbed cassettes."
+                );
+            }
             if !rescan {
                 println!(
-                    "Note: this confirms DAG validity and the scrub metadata flag only; stored payloads were not re-scanned. Use --rescan to re-check payloads."
+                    "Note: this confirms DAG/hash validity and the scrub metadata flag only; stored payloads were not re-scanned. Use --rescan to re-check payloads and headers."
                 );
                 return Ok(ExitCode::SUCCESS);
             }
-            // Best-effort re-check: run the scrubber over every stored
-            // payload and report anything it still flags. A clean rescan
-            // is not proof that no secret is present: pattern and entropy
-            // matching cannot guarantee full discovery.
+
             let mut flagged: Vec<(String, usize)> = Vec::new();
             let mut total_hits = 0usize;
+
+            // Rescan cassette-level identifier too (SEC-006).
+            {
+                let before = scrubber.total_redactions();
+                let scrubbed_id = scrubber.scrub_str(&loaded.cassette_id);
+                let hits = scrubber.total_redactions() - before;
+                if hits > 0 || scrubbed_id != loaded.cassette_id {
+                    let count = hits.max(1);
+                    total_hits += count;
+                    flagged.push(("metadata.cassette_id".to_string(), count));
+                }
+            }
+
             for node in &loaded.nodes {
                 let mut node_hits = 0usize;
+
+                // Node identifier
+                {
+                    let before = scrubber.total_redactions();
+                    let scrubbed_nid = scrubber.scrub_str(&node.node_id);
+                    let hits = scrubber.total_redactions() - before;
+                    if hits > 0 || scrubbed_nid != node.node_id {
+                        node_hits += hits.max(1);
+                    }
+                }
+
+                // Request and response JSON payloads
                 for payload in [&node.request_payload, &node.response_payload] {
                     let before = scrubber.total_redactions();
                     let scrubbed = scrubber.scrub_json(payload);
@@ -449,19 +563,58 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         node_hits += hits.max(1);
                     }
                 }
+
+                // Stringified JSON payloads nested inside recorded SSE v2/v1 streams (SEC-006)
+                if let Some(events) = sse_events_from_payload(&node.response_payload) {
+                    for event in events {
+                        let before = scrubber.total_redactions();
+                        let cleaned_data = scrub_sse_data(&scrubber, &event.data);
+                        let hits = scrubber.total_redactions() - before;
+                        if hits > 0 || cleaned_data != event.data {
+                            node_hits += hits.max(1);
+                        }
+                    }
+                } else if let Some(chunks) = sse_chunks_from_payload(&node.response_payload) {
+                    for chunk in chunks {
+                        let before = scrubber.total_redactions();
+                        let cleaned_chunk = scrub_sse_data(&scrubber, &chunk);
+                        let hits = scrubber.total_redactions() - before;
+                        if hits > 0 || cleaned_chunk != chunk {
+                            node_hits += hits.max(1);
+                        }
+                    }
+                }
+
+                // Recorded response headers (both header names and values) (SEC-006)
+                if let Some(ref headers) = node.response_headers {
+                    for (name, value) in headers {
+                        let before = scrubber.total_redactions();
+                        if is_sensitive_key(name) && value != "[REDACTED_SENSITIVE_FIELD]" {
+                            node_hits += 1;
+                            continue;
+                        }
+                        let scrubbed_val = scrubber.scrub_str(value);
+                        let hits = scrubber.total_redactions() - before;
+                        if hits > 0 || scrubbed_val != *value {
+                            node_hits += hits.max(1);
+                        }
+                    }
+                }
+
                 if node_hits > 0 {
                     total_hits += node_hits;
                     flagged.push((node.node_id.clone(), node_hits));
                 }
             }
+
             if flagged.is_empty() {
                 println!(
-                    "Rescan: no remaining secret-pattern or high-entropy hits found in stored payloads (best-effort check, not proof of absence)."
+                    "Rescan: no remaining secret-pattern or high-entropy hits found in stored payloads or headers (best-effort check, not proof of absence)."
                 );
                 Ok(ExitCode::SUCCESS)
             } else {
                 println!(
-                    "Rescan: {total_hits} remaining hit(s) in {} node(s):",
+                    "Rescan: {total_hits} remaining hit(s) in {} item(s):",
                     flagged.len()
                 );
                 for (node_id, hits) in &flagged {
@@ -473,8 +626,6 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
-/// Exit code for `diff`: 0 when compatible (or when the caller opts out of
-/// failing), 2 on breaking divergence with failing enabled.
 fn diff_exit_code(report: &TrajectoryDiffReport, fail_on_divergence: bool) -> u8 {
     if fail_on_divergence && !report.is_compatible() {
         2
@@ -483,22 +634,25 @@ fn diff_exit_code(report: &TrajectoryDiffReport, fail_on_divergence: bool) -> u8
     }
 }
 
-/// Wait for Ctrl+C (or SIGTERM on Unix) so the replay/record daemon can
-/// shut down gracefully. In record mode this is the save point: the
-/// cassette is written only after this signal arrives.
 async fn shutdown_signal() {
     let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %err, "Failed to listen for Ctrl+C signal");
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
@@ -514,6 +668,7 @@ mod tests {
     use super::*;
     use chronostrace_core::InteractionKind;
     use serde_json::{json, Value};
+    use std::collections::BTreeMap;
 
     fn fixture_cassette(id: &str, prompt: &str, response: Value) -> Cassette {
         let mut cassette = Cassette::new(id, 0.80);
@@ -547,6 +702,8 @@ mod tests {
             Commands::Replay {
                 cassette,
                 bind,
+                allow_non_loopback,
+                print_bind_addr,
                 chaos,
                 redact,
                 mode,
@@ -555,6 +712,8 @@ mod tests {
             } => {
                 assert_eq!(cassette, PathBuf::from("a.ctrace"));
                 assert_eq!(bind, "127.0.0.1:8787");
+                assert!(!allow_non_loopback);
+                assert!(!print_bind_addr);
                 assert!(chaos.chaos_profile.is_none());
                 assert!(chaos.chaos_probability.is_none());
                 assert!(redact.redact_regex.is_empty());
@@ -583,6 +742,19 @@ mod tests {
             }
             _ => panic!("expected Replay"),
         }
+    }
+
+    #[test]
+    fn sec009_validate_bind_address_blocks_non_loopback_without_opt_in() {
+        assert!(validate_bind_address("127.0.0.1:8787", false).is_ok());
+        assert!(validate_bind_address("127.0.0.1:0", false).is_ok());
+        assert!(validate_bind_address("[::1]:8787", false).is_ok());
+        assert!(validate_bind_address("localhost:8787", false).is_ok());
+
+        assert!(validate_bind_address("0.0.0.0:8787", false).is_err());
+        assert!(validate_bind_address("[::]:8787", false).is_err());
+        assert!(validate_bind_address("192.168.1.10:8787", false).is_err());
+        assert!(validate_bind_address("0.0.0.0:8787", true).is_ok());
     }
 
     #[test]
@@ -639,8 +811,6 @@ mod tests {
         }
     }
 
-    // CT-HARDEN-008: the unified chaos surface parses on both commands
-    // and invalid combinations fail fast in build_chaos.
     #[test]
     fn cli_parses_unified_chaos_flags() {
         let cli = Cli::try_parse_from([
@@ -671,7 +841,6 @@ mod tests {
             }
             _ => panic!("expected Replay"),
         }
-        // Old single-purpose flags are gone.
         assert!(Cli::try_parse_from([
             "chronostrace",
             "replay",
@@ -694,11 +863,9 @@ mod tests {
 
     #[test]
     fn build_chaos_rejects_invalid_combinations() {
-        // Neither flag: no chaos.
         assert!(build_chaos(&chaos_args(None, None, None, None, None))
             .unwrap()
             .is_none());
-        // Profile without probability, and vice versa.
         assert!(build_chaos(&chaos_args(
             Some(ChaosProfileArg::Http429),
             None,
@@ -708,7 +875,6 @@ mod tests {
         ))
         .is_err());
         assert!(build_chaos(&chaos_args(None, Some(0.5), None, None, None)).is_err());
-        // Probability out of range.
         assert!(build_chaos(&chaos_args(
             Some(ChaosProfileArg::Http429),
             Some(1.5),
@@ -717,7 +883,14 @@ mod tests {
             None
         ))
         .is_err());
-        // drop-field requires its field.
+        assert!(build_chaos(&chaos_args(
+            Some(ChaosProfileArg::Http429),
+            Some(f64::NAN),
+            None,
+            None,
+            None
+        ))
+        .is_err());
         assert!(build_chaos(&chaos_args(
             Some(ChaosProfileArg::DropField),
             Some(1.0),
@@ -726,8 +899,6 @@ mod tests {
             None
         ))
         .is_err());
-        // Per-profile options on the wrong profile are errors, not
-        // silently ignored values.
         assert!(build_chaos(&chaos_args(
             Some(ChaosProfileArg::Http429),
             Some(1.0),
@@ -760,8 +931,14 @@ mod tests {
             Some(0.0)
         ))
         .is_err());
-        // Matching per-profile options build fine (with defaults when
-        // omitted, and with explicit values when given).
+        assert!(build_chaos(&chaos_args(
+            Some(ChaosProfileArg::Truncated),
+            Some(1.0),
+            None,
+            None,
+            Some(0.95)
+        ))
+        .is_err());
         assert!(build_chaos(&chaos_args(
             Some(ChaosProfileArg::Latency),
             Some(1.0),
@@ -778,7 +955,6 @@ mod tests {
             Some(0.25)
         ))
         .is_ok());
-        // Every profile builds at probability 1.0.
         for profile in [
             ChaosProfileArg::Http429,
             ChaosProfileArg::Latency,
@@ -908,6 +1084,7 @@ mod tests {
             command: Commands::Verify {
                 cassette: p_base.clone(),
                 rescan: false,
+                require_scrubbed: false,
                 redact: RedactArgs {
                     redact_regex: vec![],
                 },
@@ -916,11 +1093,26 @@ mod tests {
         .await;
         assert!(res.is_ok());
 
+        // --require-scrubbed fails on unscrubbed fixture.
+        let res = execute_cli(Cli {
+            command: Commands::Verify {
+                cassette: p_base.clone(),
+                rescan: false,
+                require_scrubbed: true,
+                redact: RedactArgs {
+                    redact_regex: vec![],
+                },
+            },
+        })
+        .await;
+        assert_eq!(res.unwrap(), ExitCode::from(2));
+
         let res = execute_cli(Cli {
             command: Commands::Verify {
                 cassette: std::env::temp_dir()
                     .join("chronostrace-cli-test-definitely-missing.ctrace"),
                 rescan: false,
+                require_scrubbed: false,
                 redact: RedactArgs {
                     redact_regex: vec![],
                 },
@@ -935,10 +1127,6 @@ mod tests {
 
     #[tokio::test]
     async fn execute_cli_verify_rescan_flags_planted_secret() {
-        // record_node does not scrub; scrubbing normally happens before
-        // recording. A payload that still contains a secret therefore
-        // simulates a cassette that predates scrubbing or slipped
-        // through it.
         let mut planted = Cassette::new("rescan_fixture", 0.80);
         let tools = json!([{"name": "noop"}]);
         planted.record_node(
@@ -952,12 +1140,11 @@ mod tests {
         );
         let p_planted = write_cassette("rescan_planted", &planted);
 
-        // Default verify passes: it only confirms DAG validity and the
-        // scrub metadata flag.
         let res = execute_cli(Cli {
             command: Commands::Verify {
                 cassette: p_planted.clone(),
                 rescan: false,
+                require_scrubbed: false,
                 redact: RedactArgs {
                     redact_regex: vec![],
                 },
@@ -966,11 +1153,11 @@ mod tests {
         .await;
         assert_eq!(res.unwrap(), ExitCode::SUCCESS);
 
-        // Rescan must flag the planted secret and exit non-zero.
         let res = execute_cli(Cli {
             command: Commands::Verify {
                 cassette: p_planted.clone(),
                 rescan: true,
+                require_scrubbed: false,
                 redact: RedactArgs {
                     redact_regex: vec![],
                 },
@@ -979,13 +1166,31 @@ mod tests {
         .await;
         assert_eq!(res.unwrap(), ExitCode::from(2));
 
-        // A clean cassette rescans clean.
-        let clean = fixture_cassette("ok", "You are a helpful refund agent.", json!({"ok": true}));
+        // Clean already-scrubbed cassette (with previously redacted sensitive key)
+        // must pass --rescan cleanly (SEC-005).
+        let scrubber = SecretScrubber::new();
+        let scrubbed_req = scrubber.scrub_json(&json!({
+            "api_key": "live-key",
+            "model": "gpt-4o",
+            "messages": [{"content": "Line one\n    Line two"}]
+        }));
+        let mut clean = Cassette::new("rescan_clean_scrubbed", 0.80);
+        clean.record_node(
+            None,
+            InteractionKind::LlmCompletion,
+            "Line one\n    Line two",
+            &Value::Null,
+            scrubbed_req,
+            json!({"ok": true}),
+            5,
+        );
+        clean.mark_scrubbed(scrubber.policy_version(), scrubber.total_redactions());
         let p_clean = write_cassette("rescan_clean", &clean);
         let res = execute_cli(Cli {
             command: Commands::Verify {
                 cassette: p_clean.clone(),
                 rescan: true,
+                require_scrubbed: true,
                 redact: RedactArgs {
                     redact_regex: vec![],
                 },
@@ -994,12 +1199,43 @@ mod tests {
         .await;
         assert_eq!(res.unwrap(), ExitCode::SUCCESS);
 
+        // Secret planted in response_headers must be caught by --rescan (SEC-006).
+        let mut header_leak = Cassette::new("rescan_hdr_leak", 0.80);
+        let mut bad_headers = BTreeMap::new();
+        bad_headers.insert(
+            "x-request-id".to_string(),
+            "sk-proj-abcdefghijklmnopqrstuvwx".to_string(),
+        );
+        header_leak.record_node_full(
+            None,
+            InteractionKind::LlmCompletion,
+            "hi",
+            &Value::Null,
+            json!({"model": "gpt-4o", "messages": [{"content": "hi"}]}),
+            json!({"ok": true}),
+            5,
+            Some(500),
+            Some(bad_headers),
+        );
+        let p_hdr = write_cassette("rescan_hdr", &header_leak);
+        let res = execute_cli(Cli {
+            command: Commands::Verify {
+                cassette: p_hdr.clone(),
+                rescan: true,
+                require_scrubbed: false,
+                redact: RedactArgs {
+                    redact_regex: vec![],
+                },
+            },
+        })
+        .await;
+        assert_eq!(res.unwrap(), ExitCode::from(2));
+
         std::fs::remove_file(&p_planted).ok();
         std::fs::remove_file(&p_clean).ok();
+        std::fs::remove_file(&p_hdr).ok();
     }
 
-    // CT-HARDEN-009: --redact-regex parses (repeatable) and an invalid
-    // regex is a hard error before any serving or scanning happens.
     #[test]
     fn redact_regex_parses_and_rejects_invalid() {
         let args = RedactArgs {
@@ -1010,7 +1246,6 @@ mod tests {
             redact_regex: vec!["[".to_string()],
         };
         assert!(parse_redact_patterns(&bad).is_err());
-        // The flag is accepted on all three commands that take it.
         let cli = Cli::try_parse_from([
             "chronostrace",
             "replay",
@@ -1038,6 +1273,7 @@ mod tests {
             command: Commands::Verify {
                 cassette: p_clean.clone(),
                 rescan: false,
+                require_scrubbed: false,
                 redact: RedactArgs {
                     redact_regex: vec!["[".to_string()],
                 },

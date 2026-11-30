@@ -1,20 +1,21 @@
 [package]
 name = "chronostrace-proxy"
+description = "Loopback HTTP record/replay proxy, incremental SSE recorder, and MCP JSON-RPC 2.0 stdio wrapper for ChronosTrace"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-chronostrace-core = { path = "../chronostrace-core" }
-chronostrace-scrub = { path = "../chronostrace-scrub" }
-chronostrace-chaos = { path = "../chronostrace-chaos" }
+chronostrace-core = { version = "0.1.0", path = "../chronostrace-core" }
+chronostrace-scrub = { version = "0.1.0", path = "../chronostrace-scrub" }
+chronostrace-chaos = { version = "0.1.0", path = "../chronostrace-chaos" }
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-# HTTP client for record mode (upstream forwarding, including HTTPS).
-# No env proxies are used: the client connects directly, so local and
-# dev upstreams work without proxy configuration.
-reqwest = { version = "0.12", features = ["json", "stream"] }
-futures-util = "0.3"
+reqwest.workspace = true
+futures-util.workspace = true
 regex.workspace = true

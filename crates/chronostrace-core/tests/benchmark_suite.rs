@@ -24,7 +24,11 @@
 //!   durations. Payload size is the byte length of the JSON serialization
 //!   of the whole cassette (not the YAML file size).
 
-use chronostrace_core::{Cassette, InteractionKind, MatchResult};
+use chronostrace_core::diff::diff_cassettes;
+use chronostrace_core::simhash::{compute_simhash, simhash_similarity};
+use chronostrace_core::{
+    canonicalize_json, sha256_canonical_json, Cassette, InteractionKind, MatchResult,
+};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -218,4 +222,119 @@ fn benchmark_matching_latency() {
             percentile_us(&fuzzy_samples, 99.0),
         );
     }
+}
+
+#[test]
+fn benchmark_core_primitives() {
+    let sample_payload = json!({
+        "model": "gpt-4o-mini",
+        "temperature": 0.0,
+        "seed": 42,
+        "large_id": 9007199254740993i64,
+        "messages": [
+            {"role": "system", "content": prompt_for(42)},
+            {"role": "user", "content": "Refund order ORD-00042 for 92 dollars with full audit trail"}
+        ],
+        "tools": tools_payload()
+    });
+    let sample_prompt = prompt_for(42);
+    let edited_prompt = edited_prompt_for(42);
+
+    // 1. Canonical JSON + SHA-256 hashing
+    let canon_samples = run_timed(2_000, || {
+        let canonical = canonicalize_json(&sample_payload);
+        let h = sha256_canonical_json(&canonical);
+        assert_eq!(h.len(), 64);
+    });
+
+    // 2. SimHash compute + similarity
+    let fp_a = compute_simhash(&sample_prompt);
+    let simhash_samples = run_timed(5_000, || {
+        let fp_b = compute_simhash(&edited_prompt);
+        let sim = simhash_similarity(fp_a, fp_b);
+        assert!(sim >= THRESHOLD);
+    });
+
+    // 3. Cassette YAML save/load + graph diff at 100 and 1,000 nodes
+    println!();
+    println!("ChronosTrace core primitives benchmark");
+    println!(
+        "{:<28} {:>8} {:>12} {:>12} {:>12}",
+        "operation", "iters", "P50_us", "P95_us", "P99_us"
+    );
+    println!(
+        "{:<28} {:>8} {:>12.2} {:>12.2} {:>12.2}",
+        "canonical_json+sha256",
+        canon_samples.len(),
+        percentile_us(&canon_samples, 50.0),
+        percentile_us(&canon_samples, 95.0),
+        percentile_us(&canon_samples, 99.0),
+    );
+    println!(
+        "{:<28} {:>8} {:>12.2} {:>12.2} {:>12.2}",
+        "simhash_compute+compare",
+        simhash_samples.len(),
+        percentile_us(&simhash_samples, 50.0),
+        percentile_us(&simhash_samples, 95.0),
+        percentile_us(&simhash_samples, 99.0),
+    );
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("chronostrace-core-bench-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    for &size in &[100usize, 1_000] {
+        let (baseline, _, _, _, _) = build_cassette(size);
+        let mut candidate = baseline.clone();
+        // Mutate the middle node prompt slightly to exercise diff classification.
+        let mid = size / 2;
+        let mid_prompt = edited_prompt_for(mid);
+        let mid_req = request_payload(mid, &mid_prompt);
+        candidate.nodes[mid].request_payload = mid_req.clone();
+        candidate.nodes[mid].exact_request_hash = sha256_canonical_json(&mid_req);
+        candidate.nodes[mid].prompt_simhash = format!("{:016x}", compute_simhash(&mid_prompt));
+
+        let path = temp_dir.join(format!("bench-{size}.ctrace"));
+        let io_iters = if size <= 100 { 20 } else { 5 };
+        let save_samples = run_timed(io_iters, || {
+            baseline.save_to_file(&path).expect("save cassette");
+        });
+        let load_samples = run_timed(io_iters, || {
+            let loaded = Cassette::load_from_file(&path).expect("load cassette");
+            assert_eq!(loaded.nodes.len(), size);
+        });
+        let diff_iters = if size <= 100 { 50 } else { 10 };
+        let diff_samples = run_timed(diff_iters, || {
+            let report = diff_cassettes(&baseline, &candidate);
+            assert!(report.reconciled_drift_count >= 1);
+            assert!(report.is_compatible());
+        });
+
+        println!(
+            "{:<28} {:>8} {:>12.2} {:>12.2} {:>12.2}",
+            format!("cassette_save_{size}"),
+            save_samples.len(),
+            percentile_us(&save_samples, 50.0),
+            percentile_us(&save_samples, 95.0),
+            percentile_us(&save_samples, 99.0),
+        );
+        println!(
+            "{:<28} {:>8} {:>12.2} {:>12.2} {:>12.2}",
+            format!("cassette_load_{size}"),
+            load_samples.len(),
+            percentile_us(&load_samples, 50.0),
+            percentile_us(&load_samples, 95.0),
+            percentile_us(&load_samples, 99.0),
+        );
+        println!(
+            "{:<28} {:>8} {:>12.2} {:>12.2} {:>12.2}",
+            format!("diff_cassettes_{size}"),
+            diff_samples.len(),
+            percentile_us(&diff_samples, 50.0),
+            percentile_us(&diff_samples, 95.0),
+            percentile_us(&diff_samples, 99.0),
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

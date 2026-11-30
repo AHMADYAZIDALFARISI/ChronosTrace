@@ -1,12 +1,15 @@
 [package]
 name = "chronostrace-scrub"
+description = "Best-effort credential redaction pipeline (sensitive keys, regex patterns, URL scrubbing, and Shannon entropy) for ChronosTrace"
 version.workspace = true
 edition.workspace = true
-
-
-
-
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 regex.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

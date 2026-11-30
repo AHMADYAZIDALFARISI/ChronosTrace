@@ -1,17 +1,21 @@
 [package]
 name = "chronostrace-cli"
+description = "Command-line interface for ChronosTrace deterministic LLM/MCP replay, trajectory diffing, chaos testing, and cassette verification"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "chronostrace"
 path = "src/main.rs"
 
 [dependencies]
-chronostrace-core = { path = "../chronostrace-core" }
-chronostrace-scrub = { path = "../chronostrace-scrub" }
-chronostrace-chaos = { path = "../chronostrace-chaos" }
-chronostrace-proxy = { path = "../chronostrace-proxy" }
+chronostrace-core = { version = "0.1.0", path = "../chronostrace-core" }
+chronostrace-scrub = { version = "0.1.0", path = "../chronostrace-scrub" }
+chronostrace-chaos = { version = "0.1.0", path = "../chronostrace-chaos" }
+chronostrace-proxy = { version = "0.1.0", path = "../chronostrace-proxy" }
 axum.workspace = true
 clap.workspace = true
 tokio.workspace = true

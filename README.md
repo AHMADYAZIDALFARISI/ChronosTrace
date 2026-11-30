@@ -1,69 +1,69 @@
 <div align="center">
-  <img src="./assets/logo.png" alt="ChronosTrace Logo" width="140" height="140" />
+  <img src="./assets/logo.png" alt="ChronosTrace Logo" width="132" height="132" />
 </div>
 
 # ChronosTrace
 
-Deterministic VCR replay, graph-aware trajectory diffing, and chaos fault
-injection for LLM and MCP workflows.
+**Deterministic VCR replay, graph-aware trajectory diffing, and seeded chaos fault injection for LLM and Model Context Protocol (MCP) workflows.**
 
-[![CI](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/actions)
+[![CI](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-ChronosTrace records multi-turn LLM and Model Context Protocol (MCP) tool
-trajectories into content-addressed `.ctrace` cassettes and replays them
-deterministically offline. It is written in Rust, with a Python `pytest`
-plugin and a TypeScript SDK for Vitest.
+ChronosTrace records multi-turn LLM completions (JSON and SSE streams) and MCP JSON-RPC 2.0 interactions into content-addressed, schema-validated `.ctrace` cassettes, then replays them deterministically offline in CI. It is implemented in pure-Rust crates (`rustls`, zero OpenSSL dependency) with thin Python (`pytest-chronostrace`) and TypeScript (`@chronostrace/test`) test harnesses.
 
-Repository: https://github.com/AHMADYAZIDALFARISI/ChronosTrace
-Default branch: `master`
-Version: `0.1.0`
+## What ChronosTrace Is (and Is Not)
 
-## Why ChronosTrace?
+- **Is:** A deterministic replay proxy, MCP `stdio`/HTTP interceptor, DAG trajectory differ, seeded chaos injector, and best-effort secret scrubber for testing LLM/MCP applications offline.
+- **Is not:** An agent orchestration framework, production API gateway, prompt evaluation benchmark suite, or hosted observability platform. See [`docs/PRODUCT_POSITIONING.md`](./docs/PRODUCT_POSITIONING.md) for a technical comparison with VCR.py, Polly.js, WireMock, Hoverfly, and evaluation tools.
 
-- **Deterministic offline replay.** Replace live LLM API calls in tests with
-  recorded cassettes, so the same trajectory returns the same response.
-- **Safety-first matching.** Minor prompt phrasing edits can be tolerated
-  through SimHash matching, while safety-critical values must match exactly
-  (see “Three-tier matching” below).
-- **MCP stdio interception.** `chronostrace mcp-wrap` wraps an MCP
-  JSON-RPC 2.0 stdio server for recording, replay, and chaos injection,
-  normalizing volatile request IDs.
-- **Seeded chaos engineering.** Inject rate limits, outages, latency,
-  truncated payloads, and dropped fields to exercise retry and
-  circuit-breaker logic deterministically.
-- **Verified secret scrubbing.** Sensitive keys, headers, key patterns, and
-  high-entropy tokens are redacted before a cassette is written, and the
-  scrubber policy version and redaction count are recorded in metadata.
+## Architecture
 
-## Repository layout
+```mermaid
+flowchart LR
+    Test["Test Suite (pytest / Vitest / CLI)"] -->|HTTP POST /v1/* or /mcp*| Proxy["chronostrace-proxy (Axum + rustls)"]
+    Test -->|JSON-RPC 2.0 stdio| McpWrap["chronostrace mcp-wrap"]
 
-```text
-chronostrace/
-├── crates/
-│   ├── chronostrace-core/     # DAG state machine, SimHash, trajectory diff
-│   ├── chronostrace-scrub/    # Secret scrubbing (regex + Shannon entropy)
-│   ├── chronostrace-chaos/    # Seeded deterministic fault-injection engine
-│   ├── chronostrace-proxy/    # HTTP replay server and MCP stdio wrapper
-│   └── chronostrace-cli/      # CLI entry point and diff renderer
-├── sdks/
-│   ├── python/                # pytest-chronostrace plugin
-│   └── typescript/            # @chronostrace/test SDK for Vitest
-├── schemas/
-│   └── ctrace-v1.schema.json  # JSON Schema for .ctrace cassette files
-├── examples/
-│   └── langgraph-refund-agent/  # Multi-turn refund agent under chaos faults
-├── docs/
-│   ├── architecture.md
-│   ├── cassette-format.md
-│   └── compatibility.md
-├── AUDIT_FINDINGS.md
-├── IMPLEMENTATION_PLAN.md
-├── SECURITY_THREAT_MODEL.md
-└── CHANGELOG.md
+    subgraph Engine["ChronosTrace Core Engine"]
+        Scrub["chronostrace-scrub\n(Regex + Entropy + Headers)"]
+        Core["chronostrace-core\n(3-Tier DAG Matcher + Diff)"]
+        Chaos["chronostrace-chaos\n(Seeded SplitMix64 + Xorshift64*)"]
+    end
+
+    Proxy <--> Scrub
+    Proxy <--> Core
+    Proxy <--> Chaos
+    McpWrap <--> Scrub
+    McpWrap <--> Core
+    McpWrap <--> Chaos
+
+    Core <--> Cassette[".ctrace Cassette (YAML/JSON v1.0)"]
+    Cassette --> Diff["chronostrace diff / verify"]
 ```
 
-## Building the CLI
+## Key Capabilities
+
+1. **Deterministic Offline Replay:** Replay recorded OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and MCP (`/mcp`, `/mcp/call`, and `stdio`) workflows without live API keys or network access.
+2. **Three-Tier Safety-Aware Matching:**
+   - **Tier 1 (Exact):** Canonical JSON (exact 64-bit integer preservation, recursive key sort) + SHA-256 match at the active DAG parent.
+   - **Tier 2 (Structural & Safety):** Strict exact match on `InteractionKind`, tool schema/method (`structural_tool_hash`), and all safety-critical values (`safety_critical_hash`: amounts, IDs, booleans, URLs, emails, paths, SQL clauses, currencies). For `McpToolCall`, any tool argument mutation fails closed.
+   - **Tier 3 (Semantic Prompt Drift):** For `LlmCompletion` prompts with at least 5 normalized tokens whose Tier-2 safety constraints match 100%, 64-bit FNV-1a 3-word shingle SimHash tolerates minor phrasing edits above `similarity_threshold`. Unmatched requests fail closed with HTTP `412` or JSON-RPC `-32004`.
+3. **Incremental SSE Recording & Replay:** Byte-level UTF-8-safe streaming parser (WHATWG `\r`/`\r\n`/`\n` + BOM handling, 16 MiB frame cap, CRLF-smuggling prevention) storing structured v2 SSE events while maintaining v1 replay compatibility.
+4. **Graph-Aware Trajectory Diffing:** Topological DAG alignment (parent-before-child) with O(N) fingerprint indexing, forged-hash protection, HTTP status/header diffing, and sanitized `terminal`, `markdown`, and `json` reports.
+5. **Seeded Deterministic Chaos Engineering:** Unified fault profiles (`http-429`, `service-503`, `latency`, `truncated`, `drop-field`) with deterministic per-session PRNG forks (`SplitMix64` + `Xorshift64*`) across HTTP replay and MCP `stdio`.
+6. **Best-Effort Secret Scrubbing (`1.3.0-entropy-regex-jwt-url`):** Redacts sensitive field/header names (while preserving LLM token usage counters), major provider tokens, PEM blocks, URL userinfo/query secrets, and high-entropy tokens (`>= 32` chars, Shannon entropy `>= 4.25` bits/char) with custom `--redact-regex` support.
+
+## Distribution Status
+
+ChronosTrace is currently distributed **from source** (`master` / version `0.1.0`). Packages are **not yet published** to crates.io, PyPI, or npm. See [`docs/release/release-process.md`](./docs/release/release-process.md) for the release pipeline design.
+
+## Quick Start (5 Minutes)
+
+### Prerequisites
+
+- Rust **1.88+** (`cargo`, Edition 2021)
+- Optional for SDKs: Python **3.10–3.12**, Node.js **20+**
+
+### 1. Build the CLI from Source
 
 ```bash
 git clone https://github.com/AHMADYAZIDALFARISI/ChronosTrace.git
@@ -72,359 +72,117 @@ cargo build --release --package chronostrace-cli
 ./target/release/chronostrace --version
 ```
 
-The binary is named `chronostrace` (single executable, via `[[bin]]` in
-`crates/chronostrace-cli/Cargo.toml`).
+*(On Windows, the binary is `.\target\release\chronostrace.exe`.)*
 
-## Distribution status
-
-No package is published to PyPI, npm, or crates.io (see
-[`SECURITY.md`](./SECURITY.md)). Install from source as above; the
-Python and TypeScript SDKs are used from this repository (see
-[SDKs](#sdks)). The package names in the manifests
-(`pytest-chronostrace`, `@chronostrace/test`, `chronostrace-cli`) are
-not installable from registries yet.
-
-## CLI reference
-
-```text
-Usage: chronostrace <COMMAND>
-
-Commands:
-  replay    Start deterministic offline HTTP replay proxy for LLM & MCP calls
-  mcp-wrap  Wrap an MCP stdio server for recording, offline replay, or chaos injection
-  diff      Compare two .ctrace cassettes and detect trajectory regressions
-  verify    Verify cassette integrity and scrub metadata flag (--rescan re-checks payloads)
-  help      Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version
-```
-
-### `replay`
+### 2. Verify a Fixture Cassette
 
 ```bash
-chronostrace replay --cassette cassette.ctrace --bind 127.0.0.1:8787
+./target/release/chronostrace verify \
+  --cassette tests/fixtures/valid_llm_mcp_workflow.ctrace \
+  --require-scrubbed \
+  --rescan
 ```
 
-Options verified from `--help`:
-
-- `--cassette <CASSETTE>` (required)
-- `--bind <BIND>` (default: `127.0.0.1:8787`)
-- `--chaos-profile <PROFILE>` (`http-429`, `latency`, `truncated`,
-  `drop-field`, `service-503`) with `--chaos-probability <PROB>`
-  (both required together; `--chaos-seed` default `42`,
-  `--chaos-delay-ms` for `latency` only, default `500`,
-  `--chaos-keep-ratio` for `truncated` only, default `0.5`,
-  `--chaos-field` required for `drop-field`)
-- `--mode <MODE>` (`replay`, `record`; default: `replay`)
-- `--upstream <BASE_URL>` (required in record mode, e.g.
-  `http://127.0.0.1:8000`)
-- `--similarity-threshold <THRESHOLD>` (default: `0.85`; used only when
-  record mode creates a fresh cassette)
-
-The replay server serves OpenAI-compatible paths under `/v1` and MCP HTTP
-calls under `/mcp`. A request with no matching recorded node returns
-HTTP `412` (`CHRONOSTRACE_REPLAY_MISS`). Only POST routes exist:
-
-| Route | Kind |
-| ----- | ---- |
-| `/v1/chat/completions` | LLM completion |
-| `/v1/messages` | LLM completion (Anthropic Messages) |
-| `/v1/responses` | LLM completion (OpenAI Responses API) |
-| `/mcp/call` | MCP tool call |
-| `/mcp` | MCP tool call (Streamable HTTP) |
-
-Explicitly unsupported: GET routes (including SSE GET streams),
-websockets, file uploads, batch APIs, and non-POST methods on the
-routes above (unknown paths return 404, wrong methods 405).
-Parallel HTTP clients should send distinct `X-ChronosTrace-Session`
-header values; each session gets its own DAG parent pointer, while
-requests without the header share the default pointer.
-
-#### Record mode
+### 3. Record and Replay an HTTP LLM Endpoint
 
 ```bash
-chronostrace replay --mode record --upstream http://127.0.0.1:8000 \
-  --cassette cassette.ctrace
+# Record against a local or upstream OpenAI/Anthropic-compatible server (Ctrl+C writes atomically)
+./target/release/chronostrace replay \
+  --mode record \
+  --upstream https://api.openai.com \
+  --cassette refund.ctrace
+
+# Replay deterministically offline (loopback-only by default; --bind 127.0.0.1:0 --print-bind-addr for dynamic ports)
+./target/release/chronostrace replay \
+  --cassette refund.ctrace \
+  --bind 127.0.0.1:8787
 ```
 
-In record mode the same server becomes a recording proxy: requests are
-forwarded to the live upstream, the client sees the upstream response
-verbatim, and the scrubbed request/response pair is appended to the
-cassette as a new node. The original request is forwarded; only the
-scrubbed copy is stored, so a credential the upstream needs still
-works while the cassette never contains it. Forwarded headers are
-limited to an allowlist (`authorization`, `x-api-key`,
-`anthropic-version`, `anthropic-beta`); no header is ever stored in a
-cassette. JSON responses are stored as-is; SSE responses
-(`text/event-stream`) are streamed to the client as they arrive and
-stored as a structured event list (event/id/retry/data) under the
-`_chronostrace_sse` marker, and replay re-serializes those events.
-Non-2xx upstream responses are recorded with their status and safe
-response headers (`content-type`, `retry-after`, `x-request-id`) and
-replay reproduces that status; non-JSON error bodies are stored as
-text. Recording stops on Ctrl+C / SIGTERM — that is the save point,
-when the cassette is written once, atomically. Appending to an existing
-cassette continues the recorded trajectory from its last node. MCP
-stdio recording is available separately via `mcp-wrap --mode record`
-below.
-
-Limitations: the record client connects directly (no environment
-proxies) and never follows redirects. Chaos fault injection applies to
-JSON replays only, not to SSE streams.
-
-### `mcp-wrap`
+### 4. Wrap an MCP JSON-RPC 2.0 `stdio` Server
 
 ```bash
-# Record
-chronostrace mcp-wrap --mode record --cassette cassette.ctrace -- <child-command>
+# Record tool calls from a live MCP stdio server
+./target/release/chronostrace mcp-wrap \
+  --mode record \
+  --cassette mcp.ctrace -- python my_mcp_server.py
 
-# Replay (default mode)
-chronostrace mcp-wrap --mode replay --cassette cassette.ctrace
+# Replay deterministically offline with 100% deterministic 503 outage chaos
+./target/release/chronostrace mcp-wrap \
+  --mode replay \
+  --cassette mcp.ctrace \
+  --chaos-profile service-503 \
+  --chaos-probability 1.0 \
+  --chaos-seed 42
 ```
 
-Options verified from `--help`:
-
-- `--cassette <CASSETTE>` (required)
-- `--mode <MODE>` (`record`, `replay`, `passthrough`; default: `replay`)
-- `--similarity-threshold <THRESHOLD>` (default: `0.85`)
-- `--simulate-latency`
-- `--chaos-profile <PROFILE>` with `--chaos-probability <PROB>` (same
-  unified flags as `replay` above; injected errors surface as MCP
-  `isError: true` tool frames)
-- Child command after `--`
-
-On replay, a miss returns a JSON-RPC error with code `-32004`.
-
-`mcp-wrap` serves one session on one stdio stream; it is not a
-multi-client server. In record mode, recorded nodes are chained in the
-order the host issued requests, even if the child server answers them
-out of order.
-
-### `diff`
+### 5. Diff Two Cassettes in CI
 
 ```bash
-chronostrace diff baseline.ctrace candidate.ctrace --format terminal
-chronostrace diff baseline.ctrace candidate.ctrace --format markdown
-chronostrace diff baseline.ctrace candidate.ctrace --format json
+./target/release/chronostrace diff baseline.ctrace candidate.ctrace --format markdown
+# Exit 0: compatible (Identical or PromptDriftReconciled)
+# Exit 2: breaking regression (ToolArgumentMutated, ToolSchemaMutated, ResponseDiverged, TopologyDiverged)
+# Exit 1: operational or I/O error
 ```
 
-Options verified from `--help`:
-
-- `--format <FORMAT>` (`terminal`, `markdown`, `json`; default: `terminal`)
-- `--fail-on-divergence[=<true|false>]` (default: `true`)
-
-Exit codes:
-
-- `0`: compatible trajectory (`Identical` or `PromptDriftReconciled`
-  within threshold)
-- `1`: runtime or I/O error
-- `2`: breaking divergence (`ToolSchemaMutated`, `ToolArgumentMutated`,
-  `ResponseDiverged`, or `TopologyDiverged`)
-
-### `verify`
-
-```bash
-chronostrace verify --cassette cassette.ctrace
-chronostrace verify --cassette cassette.ctrace --rescan
-```
-
-Loads a cassette, validates its DAG structure, and prints a summary
-including the cassette id, node count, similarity threshold, and the
-scrub metadata flag. By default this confirms the metadata flag only;
-stored payloads are not re-scanned. `verify --rescan` re-runs the
-scrubber over every stored payload and reports any secret-pattern or
-high-entropy hits that remain (exit code 2 when hits are found). A
-clean rescan is a best-effort check, not proof that no secret is
-present.
-
-## Three-tier matching
-
-When a request arrives during replay, ChronosTrace evaluates recorded DAG
-nodes in three stages:
-
-1. **Tier 1 — Exact canonical hash.** JSON object keys are sorted
-   recursively, whole-number floats are normalized, and volatile JSON-RPC
-   `id` fields are stripped before SHA-256 comparison at the active
-   parent node.
-2. **Tier 2 — Structural and safety-critical constraints.** The
-   interaction kind, tool schema/name (`structural_tool_hash`), and all
-   safety-critical values (`safety_critical_hash`, covering amounts,
-   numeric literals, IDs, URLs, paths, and SQL) must match exactly. For
-   `McpToolCall`, any tool argument change results in a replay miss.
-3. **Tier 3 — SimHash candidate retrieval.** For `LlmCompletion`, if Tier 2
-   passes, a 64-bit FNV-1a 3-word shingle SimHash is computed over the
-   prompt text. If similarity meets the cassette
-   `metadata.similarity_threshold`, the recorded response is replayed;
-   otherwise ChronosTrace returns an explicit replay miss (HTTP `412` or
-   JSON-RPC `-32004`).
-
-See [`docs/architecture.md`](./docs/architecture.md) and
-[`docs/cassette-format.md`](./docs/cassette-format.md) for details.
-
-## Chaos fault injection
-
-All fault profiles in `chronostrace-chaos` are driven by a seeded
-Xorshift64* generator with probability clamped to `[0.0, 1.0]`:
-
-| Fault variant | Behavior |
-|---|---|
-| `Http429RateLimit { retry_after_secs }` | HTTP `429` with a `Retry-After` header |
-| `ServiceUnavailable503` | HTTP `503`, or an MCP `isError: true` tool response frame |
-| `LatencySpike { delay_ms }` | Delay before returning the payload |
-| `TruncatedJsonPayload { keep_ratio }` | Truncate JSON output at `keep_ratio`, clamped to `[0.1, 0.9]`, at a UTF-8 boundary |
-| `DropSchemaField { field_name }` | Recursively remove `field_name` from the response JSON tree |
-
-Both `replay` (HTTP) and `mcp-wrap` (stdio) expose the same chaos
-surface: `--chaos-profile` (`http-429`, `latency`, `truncated`,
-`drop-field`, `service-503`) plus `--chaos-probability`, with a
-deterministic `--chaos-seed` (default `42`). Invalid combinations
-fail fast (profile without probability, per-profile options on the
-wrong profile, `drop-field` without `--chaos-field`).
-
-Support matrix, proven by tests: all five profiles work through HTTP
-replay and through MCP stdio frames (where injected errors surface
-as `isError: true` tool frames). SSE streams explicitly ignore chaos
-(they replay recorded events verbatim). The old single-purpose
-flags (`--chaos-rate-limit-prob`, `--chaos-service-outage-prob`)
-were removed; the Python/TS SDK option names (`chaos_rate_limit_prob`,
-`chaosRateLimitProb`, `chaosServiceOutageProb`) still exist and now
-translate to the unified flags.
-
-## Secret scrubbing
-
-`chronostrace-scrub` redacts, before a cassette is written:
-
-- sensitive field names (for example API keys, authorization, cookies,
-  secrets, passwords, `passwd`/`pwd`, and token keys: exact `token`,
-  `*_token` such as `refresh_token`/`id_token`/`access_token`, and
-  `token_*` — deliberately not a bare substring, so usage counts
-  like `max_tokens` and `tokens_used` survive),
-- key patterns (including `sk-` and `sk-ant-` Anthropic keys,
-  `gh[pousr]_` style tokens, and JWTs),
-- authorization headers and PEM blocks,
-- tokens of at least 32 characters whose Shannon entropy is at least
-  `4.25` bits per character (HTTP(S) URLs excluded).
-
-Custom patterns can be added per command with repeatable
-`--redact-regex <REGEX>` (on `replay`, `mcp-wrap`, and `verify`;
-matches are replaced with `[REDACTED_CUSTOM]`, and an invalid regex
-is a hard error).
-
-Scrubber policy version `1.2.0-entropy-regex-jwt` and the redaction count are
-recorded in cassette metadata. Cassettes are marked `scrubbed` only after
-scrubbing is applied.
-
-Documented limits (not defects): short low-entropy secrets in unkeyed
-fields cannot be detected without unacceptable false positives;
-encoded secrets are caught only as standalone high-entropy tokens;
-split or encrypted secrets are out of scope. `verify --rescan` is a
-best-effort re-check, not proof that no secret is present.
-
-Residual risk, documented in
-[`SECURITY_THREAT_MODEL.md`](./SECURITY_THREAT_MODEL.md): regex plus
-entropy filtering cannot guarantee finding short, low-entropy secrets.
-Use test-only credentials when recording.
-
-## Cassette format
-
-Cassettes are `.ctrace` files (version `1.0`) validated against
-[`schemas/ctrace-v1.schema.json`](./schemas/ctrace-v1.schema.json). Each
-cassette has an id, metadata (`created_at`, `similarity_threshold`,
-`scrubbed`, `scrubber_policy_version`, `redaction_count`), and an ordered
-list of DAG nodes linked by `parent_id`. Nodes carry the exact request
-hash, prompt SimHash, structural tool hash, request and response
-payloads, and recorded latency.
-
-Writes are atomic (unique temporary file per write, sync, rename) and DAG validation
-rejects duplicate nodes, missing parents, self-parents, and cycles.
-
-## SDKs
+## SDK Usage
 
 ### Python (`pytest-chronostrace`)
 
-The plugin lives at `sdks/python/pytest_chronostrace/plugin.py`. Tests
-marked with `@pytest.mark.chronostrace(<cassette>)` get a local replay
-daemon started automatically, with readiness polling (not a fixed sleep),
-early-exit detection, and safe child cleanup. The plugin sets, scoped to
-each test:
+```python
+import pytest
 
-- `OPENAI_BASE_URL` → `<daemon>/v1`
-- `ANTHROPIC_BASE_URL` → `<daemon>`
-- `CHRONOSTRACE_MCP_PROXY` → `<daemon>/mcp/call`
-
-The marker also accepts `chaos_rate_limit_prob` to inject HTTP 429 faults
-during the test.
-
-### TypeScript (`@chronostrace/test`)
-
-The SDK lives at `sdks/typescript/src/index.ts` and provides:
-
-- `withChronosTrace(options, fn)` — spawns the replay daemon on an
-  ephemeral port, waits for readiness, and tears it down (SIGTERM, then
-  SIGKILL after 1 second). It mutates `process.env` only when
-  `injectEnv: true` is passed.
-- `McpStdioTestClient` — a JSON-RPC 2.0 stdio client over
-  `chronostrace mcp-wrap`, with per-request timeouts.
-- `diffCassettes(baseline, candidate)` — runs `chronostrace diff
-  --format json` and returns compatibility plus the structured report.
-- `CassetteBuilder` — builds `.ctrace` cassettes programmatically with
-  canonical hashes and SimHashes matching the Rust core.
-- `canonicalizeJson`, `sha256CanonicalJson`, `computeSimHashHex` —
-  TypeScript ports aligned with the Rust implementations.
-
-The TypeScript end-to-end suite at
-`sdks/typescript/tests/chronostrace.e2e.test.ts` covers deterministic
-replay, SimHash-tolerant prompt edits, HTTP 429 recovery with backoff,
-MCP 503 circuit breaking, and argument-mutation detection via diff.
-
-## Compatibility
-
-See [`docs/compatibility.md`](./docs/compatibility.md):
-
-- Rust MSRV: 1.78+ (Edition 2021)
-- Python SDK: Python 3.10, 3.11, 3.12
-- TypeScript SDK: Node.js 20.x, 22.x
-- Operating systems: Linux (`x86_64`, `aarch64`), macOS (`x86_64`,
-  `aarch64`), Windows (`x86_64`)
-
-Continuous integration (`.github/workflows/ci.yml`) runs on push and pull
-request to branches `master` and `main`, covering formatting, Clippy,
-workspace tests, and both SDK suites.
-
-## Development and verification
-
-From the repository root:
-
-```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-cargo build --release --package chronostrace-cli
-python3 -m py_compile sdks/python/pytest_chronostrace/plugin.py
+@pytest.mark.chronostrace(
+    cassette="tests/fixtures/valid_llm_mcp_workflow.ctrace",
+    chaos_profile="http-429",
+    chaos_probability=0.5,
+    chaos_seed=42,
+)
+def test_refund_workflow_resilience(chronostrace):
+    # `chronostrace` yields base_url, openai_base_url, anthropic_base_url, mcp_http_url.
+    # OPENAI_BASE_URL / ANTHROPIC_BASE_URL / CHRONOSTRACE_MCP_PROXY are scoped to this test
+    # unless inject_env=False is passed.
+    assert chronostrace.openai_base_url.endswith("/v1")
 ```
 
-From `sdks/typescript`, with the release binary available:
+### TypeScript (`@chronostrace/test` — Vitest & Node.js)
 
-```bash
-export CHRONOSTRACE_BIN_PATH="$(pwd)/../../target/release/chronostrace"
-npm install
-npm run typecheck
-npm test
+```ts
+import { withChronosTrace, McpStdioTestClient, diffCassettes } from "@chronostrace/test";
+
+await withChronosTrace(
+  { cassette: "tests/fixtures/valid_llm_mcp_workflow.ctrace", chaosProfile: "http-429", chaosProbability: 0.5, chaosSeed: 42 },
+  async (ctx) => {
+    // ctx provides baseUrl, openAiBaseUrl, anthropicBaseUrl, mcpHttpUrl
+    const response = await fetch(`${ctx.openAiBaseUrl}/chat/completions`, { /* ... */ });
+  }
+);
 ```
 
-See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the full checklist and
-engineering rules.
+## Compatibility Matrix
 
-## Further reading
+| Component | Supported Versions / Targets | Verification Scope |
+| --- | --- | --- |
+| Rust workspace | MSRV **1.88** (Edition 2021), stable | Local Windows + GitHub Actions CI (`ubuntu-latest`, `macos-15`, `windows-latest`, MSRV 1.88 job) |
+| Python SDK (`pytest-chronostrace`) | Python **3.10, 3.11, 3.12** (`pytest >= 7.4`) | Local Windows venv + wheel build/clean-install + CI Linux matrix |
+| TypeScript SDK (`@chronostrace/test`) | Node.js **20.x, 22.x+** (ESM + CJS) | Local Windows (`npm ci`, ESM/CJS smoke, Vitest E2E) + CI Linux matrix |
+| Cassette Schema | `.ctrace` **v1.0** (JSON Schema Draft 2020-12) | `scripts/validate_schema.py` against real Rust-serialized fixtures |
 
-- [`AUDIT_FINDINGS.md`](./AUDIT_FINDINGS.md) — findings CT-001 to CT-016
-  and their implementation status
-- [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md)
-- [`SECURITY_THREAT_MODEL.md`](./SECURITY_THREAT_MODEL.md)
-- [`CHANGELOG.md`](./CHANGELOG.md)
+See [`docs/compatibility.md`](./docs/compatibility.md) for full details.
+
+## Security & Known Limitations
+
+- **Loopback-only by default:** `chronostrace replay` refuses non-loopback `--bind` addresses unless `--allow-non-loopback` is explicitly supplied, and enforces loopback `Host`-header validation to mitigate DNS rebinding.
+- **SSRF guards in record mode:** `--upstream` blocks cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`), embedded credentials, query strings, and redirects.
+- **Best-effort scrubbing only:** Regex and Shannon-entropy scrubbing **cannot guarantee 100% detection** of short, low-entropy, split, or custom-encoded secrets. Always record with disposable test credentials and review cassettes (including `verify --require-scrubbed --rescan`) before committing.
+- **Unsupported HTTP endpoints:** Only POST to `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/mcp/call`, and `/mcp` are supported. GET streams, WebSockets, multipart file uploads, and batch APIs are out of scope.
+- **Security reporting:** See [`SECURITY.md`](./SECURITY.md) and [`SECURITY_THREAT_MODEL.md`](./SECURITY_THREAT_MODEL.md).
+
+## Documentation Index
+
+- **Guides:** [Getting Started](./docs/guides/getting-started.md) · [MCP Integration](./docs/guides/mcp-integration.md) · [Chaos Engineering](./docs/guides/chaos-engineering.md) · [Troubleshooting](./docs/troubleshooting/common-issues.md)
+- **Architecture & Decisions:** [Architecture Overview](./docs/architecture.md) · [ADR-001: Pure-Rust TLS (`rustls`)](./docs/architecture/adr-001-rustls-tls.md) · [ADR-002: Cassette v1.0 Evolution](./docs/architecture/adr-002-cassette-evolution.md)
+- **Reference:** [CLI Reference](./docs/reference/cli.md) · [Cassette Format v1.0](./docs/cassette-format.md) · [Compatibility Matrix](./docs/compatibility.md) · [Reproducible Benchmarks](./docs/benchmarks.md)
+- **Project Governance & Audits:** [Product Positioning](./docs/PRODUCT_POSITIONING.md) · [Roadmap](./ROADMAP.md) · [Open Source Readiness](./docs/OPEN_SOURCE_READINESS.md) · [Release Process](./docs/release/release-process.md) · [Security Review](./docs/security/SECURITY_REVIEW.md) · [Contributing](./CONTRIBUTING.md) · [Changelog](./CHANGELOG.md)
 
 ## License
 
