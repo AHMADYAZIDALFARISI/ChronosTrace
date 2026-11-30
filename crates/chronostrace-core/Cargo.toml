@@ -1,7 +1,11 @@
 [package]
 name = "chronostrace-core"
+description = "Deterministic DAG cassette model, three-tier safety-aware matching, SimHash, and graph-aware trajectory diffing for ChronosTrace"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
@@ -12,4 +16,4 @@ hex.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+proptest.workspace = true

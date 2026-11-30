@@ -1,7 +1,11 @@
 [package]
 name = "chronostrace-cli"
+description = "Command-line interface for ChronosTrace deterministic LLM/MCP replay, trajectory diffing, chaos testing, and cassette verification"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "chronostrace"
