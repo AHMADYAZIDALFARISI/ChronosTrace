@@ -52,9 +52,26 @@ flowchart LR
 5. **Seeded Deterministic Chaos Engineering:** Unified fault profiles (`http-429`, `service-503`, `latency`, `truncated`, `drop-field`) with deterministic per-session PRNG forks (`SplitMix64` + `Xorshift64*`) across HTTP replay and MCP `stdio`.
 6. **Best-Effort Secret Scrubbing (`1.3.0-entropy-regex-jwt-url`):** Redacts sensitive field/header names (while preserving LLM token usage counters), major provider tokens, PEM blocks, URL userinfo/query secrets, and high-entropy tokens (`>= 32` chars, Shannon entropy `>= 4.25` bits/char) with custom `--redact-regex` support.
 
-## Distribution Status
+## Installation & Distribution
 
-ChronosTrace is currently distributed **from source** (`master` / version `0.1.0`). Packages are **not yet published** to crates.io, PyPI, or npm. See [`docs/release/release-process.md`](./docs/release/release-process.md) for the release pipeline design.
+Official prebuilt artifacts are published on **[GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases)** with `SHA256SUMS`, a CycloneDX SBOM (`chronostrace-sbom.cdx.json`), and SLSA build provenance attestations:
+
+- **Prebuilt CLI Binary (Linux `x86_64`/`aarch64` static `musl`, macOS `x86_64`/`arm64`, Windows `x86_64`):**
+  Download the archive for your platform from [GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/latest), verify its checksum against `SHA256SUMS`, and place `chronostrace` (or `chronostrace.exe`) on your `PATH`.
+- **Python `pytest` Plugin (includes bundled native CLI binary):**
+  Install the platform wheel directly from [GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/latest), for example on Linux `x86_64`:
+  ```bash
+  pip install https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/download/v0.2.0/pytest_chronostrace-0.2.0-py3-none-manylinux_2_28_x86_64.whl
+  chronostrace --version
+  ```
+- **TypeScript SDK (`@chronostrace/test`):**
+  Install the verified ESM+CJS tarball from [GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/latest) (with the `chronostrace` CLI binary on `PATH` or via `CHRONOSTRACE_BIN_PATH`):
+  ```bash
+  npm install --save-dev https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/download/v0.2.0/chronostrace-test-0.2.0.tgz
+  ```
+- **Build from Source:** Requires Rust **1.88+** (see Quick Start below).
+
+*(Public PyPI, npm, and crates.io registry mirrors are not yet enabled; see [`docs/release/release-process.md`](./docs/release/release-process.md).)*
 
 ## Quick Start (5 Minutes)
 

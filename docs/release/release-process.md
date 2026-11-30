@@ -4,11 +4,11 @@ ChronosTrace's automated release pipeline lives in [`.github/workflows/release.y
 
 ## Distribution Channels (Target)
 
-1. **GitHub Releases:** Prebuilt static CLI archives (`.tar.gz` for Linux/macOS, `.zip` for Windows), per-archive `.sha256`, unified `SHA256SUMS`, CycloneDX SBOM (`chronostrace-sbom.cdx.json`), and SLSA build provenance attestations (`actions/attest-build-provenance`).
-2. **PyPI (`pytest-chronostrace`):** Multi-platform wheels built via `maturin` (`bindings = "bin"`) embedding the native `chronostrace` binary and published via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`).
-3. **npm (`@chronostrace/test` + `@chronostrace/cli-*`):** Root ESM+CJS SDK plus 5 platform binary packages (`os`/`cpu` scoped; Linux `musl` packages intentionally omit `libc` because pure-Rust static binaries run on both `glibc` and `musl` Linux distributions) published with `--provenance`.
+1. **GitHub Releases (Active):** Prebuilt static CLI archives (`.tar.gz` for Linux/macOS, `.zip` for Windows), multi-platform Python `.whl` wheels (embedding the native binary), verified `@chronostrace/test` `.tgz` tarball, per-archive `.sha256`, unified `SHA256SUMS`, CycloneDX SBOM (`chronostrace-sbom.cdx.json`), and SLSA build provenance attestations (`actions/attest-build-provenance`).
+2. **PyPI (`pytest-chronostrace`, Opt-In):** Enabled when the repository variable `ENABLE_PYPI_PUBLISH=true` is set and a PyPI Trusted Publisher is linked to GitHub environment `pypi`.
+3. **npm (`@chronostrace/test` + `@chronostrace/cli-*`, Opt-In):** Enabled when the repository variable `ENABLE_NPM_PUBLISH=true` is set and `NPM_TOKEN` is configured in GitHub environment `npm`. Static Linux `musl` packages intentionally omit `libc` so both `glibc` and `musl` Linux distributions install them seamlessly.
 
-> **Current Status:** No release has been published to PyPI, npm, or crates.io yet. Always run a `workflow_dispatch` dry run (`dry_run: true`) before pushing a release tag.
+> **Registry Opt-In:** When `ENABLE_PYPI_PUBLISH` and `ENABLE_NPM_PUBLISH` are unset, pushing a `vX.Y.Z` tag publishes the full multi-platform **GitHub Release** cleanly and skips PyPI/npm publish jobs without failing the workflow.
 
 ## Target Build Matrix
 

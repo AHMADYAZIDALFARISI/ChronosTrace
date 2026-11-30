@@ -1,6 +1,6 @@
 {
   "name": "@chronostrace/test",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Deterministic VCR replay, trajectory diffing, and seeded chaos fault injection harness for LLM and MCP workflows in Node.js and Vitest",
   "license": "Apache-2.0",
   "repository": {

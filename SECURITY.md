@@ -4,7 +4,8 @@
 
 | Version / Branch | Supported | Notes |
 | --- | --- | --- |
-| `master` (development / `0.1.x`) | Yes | Active maintenance and hardening |
+| `0.2.x` / `master` | Yes | Active maintenance and hardening |
+| `0.1.x` | No | Upgrade to `0.2.0`+ |
 
 ## Reporting a Vulnerability
 
@@ -39,4 +40,4 @@ Key operational expectations:
 
 ## Distribution & Artifact Provenance
 
-ChronosTrace packages are **not currently published** to crates.io, PyPI, or npm. Official future releases will only be published from maintainer-signed Git tags via `.github/workflows/release.yml` with SHA-256 checksums, CycloneDX SBOMs, and OIDC/SLSA build provenance attestations. Do not trust unofficial third-party mirrors or pre-built binaries claiming to be ChronosTrace releases.
+Official ChronosTrace prebuilt CLI archives, Python wheels, and TypeScript SDK tarballs are published exclusively through **GitHub Releases** on `https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases` with `SHA256SUMS`, CycloneDX SBOMs (`chronostrace-sbom.cdx.json`), and SLSA build provenance attestations (`actions/attest-build-provenance`). Public PyPI, npm, and crates.io mirrors are opt-in via maintainer-configured OIDC/Trusted Publishing workflows. Do not trust unofficial third-party mirrors or pre-built binaries.

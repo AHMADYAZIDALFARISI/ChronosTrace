@@ -8,9 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-chronostrace-core = { version = "0.1.0", path = "../chronostrace-core" }
-chronostrace-scrub = { version = "0.1.0", path = "../chronostrace-scrub" }
-chronostrace-chaos = { version = "0.1.0", path = "../chronostrace-chaos" }
+chronostrace-core = { version = "0.2.0", path = "../chronostrace-core" }
+chronostrace-scrub = { version = "0.2.0", path = "../chronostrace-scrub" }
+chronostrace-chaos = { version = "0.2.0", path = "../chronostrace-chaos" }
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true
