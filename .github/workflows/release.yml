@@ -187,7 +187,7 @@ jobs:
         with:
           path: .
           format: cyclonedx-json
-          output-file: release-assets/chronostrace-sbom.cdx.json
+          output-file: chronostrace-sbom.cdx.json
           upload-artifact: false
 
       - name: Download all CLI release archives
@@ -211,8 +211,9 @@ jobs:
           path: release-assets
 
       - name: Generate unified SHA256SUMS manifest across all release assets
-        working-directory: release-assets
         run: |
+          mv chronostrace-sbom.cdx.json release-assets/chronostrace-sbom.cdx.json
+          cd release-assets
           shasum -a 256 *.tar.gz *.zip *.whl *.tgz chronostrace-sbom.cdx.json | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
