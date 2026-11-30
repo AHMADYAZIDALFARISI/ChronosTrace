@@ -17,8 +17,8 @@
 | --- | --- | --- |
 | `x86_64-unknown-linux-musl` | Static CLI `.tar.gz`, npm `@chronostrace/cli-linux-x64-musl` (glibc + musl) | CI-configured (`ubuntu-latest`, `cargo-zigbuild`, pure-Rust `rustls`) |
 | `aarch64-unknown-linux-musl` | Static CLI `.tar.gz`, npm `@chronostrace/cli-linux-arm64-musl` | CI-configured (`ubuntu-latest`, `cargo-zigbuild`, pure-Rust `rustls`) |
-| `x86_64-apple-darwin` | CLI `.tar.gz`, npm `@chronostrace/cli-darwin-x64`, macOS wheel | CI-configured (cross-compiled on `macos-14`) |
-| `aarch64-apple-darwin` | CLI `.tar.gz`, npm `@chronostrace/cli-darwin-arm64`, macOS wheel | CI-configured (`macos-14`) |
+| `x86_64-apple-darwin` | CLI `.tar.gz`, npm `@chronostrace/cli-darwin-x64`, macOS wheel | CI-configured (cross-compiled on `macos-15`) |
+| `aarch64-apple-darwin` | CLI `.tar.gz`, npm `@chronostrace/cli-darwin-arm64`, macOS wheel | CI-configured (`macos-15`) |
 | `x86_64-pc-windows-msvc` | CLI `.zip`, npm `@chronostrace/cli-win32-x64-msvc`, Windows wheel | **Locally verified** (Windows 11 `x86_64`) + CI (`windows-latest`) |
 
 ## Supported HTTP & MCP Protocol Surfaces

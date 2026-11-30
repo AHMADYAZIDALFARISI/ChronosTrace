@@ -16,8 +16,8 @@ ChronosTrace's automated release pipeline lives in [`.github/workflows/release.y
 | --- | --- | --- | --- |
 | Linux `x86_64` | `x86_64-unknown-linux-musl` (`cargo-zigbuild`) | `manylinux_2_28` `x86_64` | `@chronostrace/cli-linux-x64-musl` |
 | Linux `aarch64` | `aarch64-unknown-linux-musl` (`cargo-zigbuild`) | `manylinux_2_28` `aarch64` | `@chronostrace/cli-linux-arm64-musl` |
-| macOS `x86_64` | `x86_64-apple-darwin` (cross on `macos-14`) | `macos-14` `x86_64` | `@chronostrace/cli-darwin-x64` |
-| macOS `aarch64` | `aarch64-apple-darwin` (`macos-14`) | `macos-14` `aarch64` | `@chronostrace/cli-darwin-arm64` |
+| macOS `x86_64` | `x86_64-apple-darwin` (cross on `macos-15`) | `macos-15` `x86_64` | `@chronostrace/cli-darwin-x64` |
+| macOS `aarch64` | `aarch64-apple-darwin` (`macos-15`) | `macos-15` `aarch64` | `@chronostrace/cli-darwin-arm64` |
 | Windows `x86_64` | `x86_64-pc-windows-msvc` (`windows-latest`) | `windows-latest` `x64` | `@chronostrace/cli-win32-x64-msvc` |
 
 ## Pre-Release Checklist

@@ -48,14 +48,14 @@ jobs:
             bin_name: chronostrace
             npm_dir: cli-linux-arm64-musl
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             use_zigbuild: false
             can_smoke_test: false
             archive_ext: tar.gz
             bin_name: chronostrace
             npm_dir: cli-darwin-x64
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             use_zigbuild: false
             can_smoke_test: true
             archive_ext: tar.gz
@@ -233,10 +233,10 @@ jobs:
           - os: ubuntu-latest
             target: aarch64
             manylinux: "2_28"
-          - os: macos-14
+          - os: macos-15
             target: x86_64
             manylinux: ""
-          - os: macos-14
+          - os: macos-15
             target: aarch64
             manylinux: ""
           - os: windows-latest

@@ -162,7 +162,7 @@ await withChronosTrace(
 
 | Component | Supported Versions / Targets | Verification Scope |
 | --- | --- | --- |
-| Rust workspace | MSRV **1.88** (Edition 2021), stable | Local Windows + GitHub Actions CI (`ubuntu-latest`, `macos-14`, `windows-latest`, MSRV 1.88 job) |
+| Rust workspace | MSRV **1.88** (Edition 2021), stable | Local Windows + GitHub Actions CI (`ubuntu-latest`, `macos-15`, `windows-latest`, MSRV 1.88 job) |
 | Python SDK (`pytest-chronostrace`) | Python **3.10, 3.11, 3.12** (`pytest >= 7.4`) | Local Windows venv + wheel build/clean-install + CI Linux matrix |
 | TypeScript SDK (`@chronostrace/test`) | Node.js **20.x, 22.x+** (ESM + CJS) | Local Windows (`npm ci`, ESM/CJS smoke, Vitest E2E) + CI Linux matrix |
 | Cassette Schema | `.ctrace` **v1.0** (JSON Schema Draft 2020-12) | `scripts/validate_schema.py` against real Rust-serialized fixtures |
