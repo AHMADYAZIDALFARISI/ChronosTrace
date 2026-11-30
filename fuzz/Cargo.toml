@@ -1,0 +1,36 @@
+[package]
+name = "chronostrace-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+chronostrace-core = { path = "../crates/chronostrace-core" }
+chronostrace-proxy = { path = "../crates/chronostrace-proxy" }
+chronostrace-scrub = { path = "../crates/chronostrace-scrub" }
+serde_yaml = "0.9"
+
+[[bin]]
+name = "fuzz_cassette_yaml"
+path = "fuzz_targets/fuzz_cassette_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sse_parser"
+path = "fuzz_targets/fuzz_sse_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_scrubber"
+path = "fuzz_targets/fuzz_scrubber.rs"
+test = false
+doc = false
+bench = false
