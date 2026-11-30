@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -8,7 +8,16 @@ import { resolveChronosTraceBinary } from "./bin-path.js";
 
 export { resolveChronosTraceBinary } from "./bin-path.js";
 
+const MAX_STDERR_CHARS = 32 * 1024;
+
 export type InteractionKind = "LlmCompletion" | "McpToolCall" | "HttpToolCall";
+
+export type ChaosProfileName =
+  | "http-429"
+  | "service-503"
+  | "latency"
+  | "truncated"
+  | "drop-field";
 
 export type DiffKind =
   | "Identical"
@@ -17,6 +26,12 @@ export type DiffKind =
   | "ToolArgumentMutated"
   | "ResponseDiverged"
   | "TopologyDiverged";
+
+export type TopologyReason =
+  | "MissingInCandidate"
+  | "AddedInCandidate"
+  | "ReorderedOrParentChanged"
+  | "PromptDriftBelowThreshold";
 
 export interface FieldDelta {
   path: string;
@@ -31,6 +46,7 @@ export interface StepDiff {
   interaction_kind: InteractionKind;
   target_name: string;
   kind: DiffKind;
+  topology_reason?: TopologyReason;
   prompt_similarity: number;
   baseline_latency_ms: number;
   candidate_latency_ms: number;
@@ -53,38 +69,103 @@ export interface TrajectoryDiffReport {
   steps: StepDiff[];
 }
 
-export interface ChronosTraceOptions {
+export interface ChaosOptions {
+  chaosProfile?: ChaosProfileName;
+  chaosProbability?: number;
+  chaosSeed?: number;
+  chaosDelayMs?: number;
+  chaosKeepRatio?: number;
+  chaosField?: string;
+}
+
+export interface ChronosTraceOptions extends ChaosOptions {
   cassette: string;
+  /** Convenience shorthand for `chaosProfile: "http-429"` and `chaosProbability`. */
   chaosRateLimitProb?: number;
-  /** Default false agar tidak memutasi process.env global pada pengujian paralel (CT-012) */
+  /** Extra regex patterns forwarded to `--redact-regex`. */
+  redactRegex?: string[];
+  /**
+   * When true, temporarily overrides `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`,
+   * and `CHRONOSTRACE_MCP_PROXY` on `process.env`. Defaults to `false` so
+   * parallel tests do not mutate shared process-global environment state.
+   */
   injectEnv?: boolean;
+  /** Maximum milliseconds to wait for the replay proxy to bind. Defaults to 6000. */
+  startupTimeoutMs?: number;
 }
 
 export interface ChronosTraceContext {
   baseUrl: string;
   openAiBaseUrl: string;
+  anthropicBaseUrl: string;
   mcpHttpUrl: string;
   cassettePath: string;
 }
 
-async function getEphemeralPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (addr && typeof addr === "object") {
-        const port = addr.port;
-        server.close(() => resolve(port));
-      } else {
-        server.close(() => reject(new Error("Failed to allocate ephemeral port")));
+function appendBounded(current: string, chunk: string): string {
+  const combined = current + chunk;
+  if (combined.length <= MAX_STDERR_CHARS) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_STDERR_CHARS);
+}
+
+function appendChaosArgs(args: string[], opts: ChaosOptions): void {
+  if (opts.chaosProfile !== undefined) {
+    args.push("--chaos-profile", opts.chaosProfile);
+  }
+  if (typeof opts.chaosProbability === "number") {
+    args.push("--chaos-probability", String(opts.chaosProbability));
+  }
+  if (typeof opts.chaosSeed === "number") {
+    args.push("--chaos-seed", String(opts.chaosSeed));
+  }
+  if (typeof opts.chaosDelayMs === "number") {
+    args.push("--chaos-delay-ms", String(opts.chaosDelayMs));
+  }
+  if (typeof opts.chaosKeepRatio === "number") {
+    args.push("--chaos-keep-ratio", String(opts.chaosKeepRatio));
+  }
+  if (opts.chaosField !== undefined) {
+    args.push("--chaos-field", opts.chaosField);
+  }
+}
+
+async function stopChildCleanly(child: ChildProcess, graceMs = 1000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Process already exited.
       }
+      resolve();
+    }, graceMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
     });
   });
 }
 
-async function waitForPortReady(port: number, child: ChildProcess, timeoutMs = 4000): Promise<void> {
+async function waitForPortReady(
+  host: string,
+  port: number,
+  child: ChildProcess,
+  timeoutMs = 4000
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
@@ -92,7 +173,7 @@ async function waitForPortReady(port: number, child: ChildProcess, timeoutMs = 4
     }
     try {
       await new Promise<void>((resolve, reject) => {
-        const socket = net.connect(port, "127.0.0.1");
+        const socket = net.connect(port, host);
         socket.once("connect", () => {
           socket.destroy();
           resolve();
@@ -107,21 +188,123 @@ async function waitForPortReady(port: number, child: ChildProcess, timeoutMs = 4
       await new Promise((r) => setTimeout(r, 20));
     }
   }
-  throw new Error(`Timed out waiting for ChronosTrace daemon on 127.0.0.1:${port}`);
+  throw new Error(`Timed out waiting for ChronosTrace daemon on ${host}:${port}`);
+}
+
+async function waitForBindAddress(
+  child: ChildProcess,
+  timeoutMs: number
+): Promise<{ host: string; port: number; bindAddr: string }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let buffer = "";
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stdout?.off("data", onData);
+      child.off("error", onError);
+      child.off("exit", onExit);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const succeed = (line: string) => {
+      if (settled) return;
+      let cleaned = line.trim();
+      if (cleaned.startsWith("CHRONOSTRACE_LISTENING=")) {
+        cleaned = cleaned.slice("CHRONOSTRACE_LISTENING=".length);
+      }
+      if (cleaned.startsWith("http://")) {
+        cleaned = cleaned.slice("http://".length);
+      } else if (cleaned.startsWith("https://")) {
+        cleaned = cleaned.slice("https://".length);
+      }
+      cleaned = cleaned.replace(/\/+$/, "");
+      const idx = cleaned.lastIndexOf(":");
+      const rawHost = idx > 0 ? cleaned.slice(0, idx) : "127.0.0.1";
+      const host = rawHost.replace(/^\[|\]$/g, "") || "127.0.0.1";
+      const port = idx > 0 ? Number(cleaned.slice(idx + 1)) : Number.NaN;
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+        fail(new Error(`Invalid bind address reported by ChronosTrace: "${line.trim()}"`));
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({ host, port, bindAddr: `${rawHost}:${port}` });
+    };
+
+    const onData = (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const nl = buffer.indexOf("\n");
+      if (nl !== -1) {
+        succeed(buffer.slice(0, nl));
+      }
+    };
+
+    const onError = (err: Error) => {
+      fail(new Error(`Failed to spawn ChronosTrace binary: ${err.message}`));
+    };
+
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      fail(
+        new Error(
+          `ChronosTrace daemon exited prematurely before binding (code=${code}, signal=${signal})`
+        )
+      );
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`Timed out waiting ${timeoutMs}ms for ChronosTrace bind address`));
+    }, timeoutMs);
+
+    child.stdout?.on("data", onData);
+    child.once("error", onError);
+    child.once("exit", onExit);
+  });
 }
 
 export async function withChronosTrace<T>(
   options: ChronosTraceOptions,
   fn: (ctx: ChronosTraceContext) => Promise<T>
 ): Promise<T> {
+  if (!options.cassette) {
+    throw new Error("withChronosTrace requires a non-empty `cassette` path.");
+  }
+
   const bin = resolveChronosTraceBinary();
-  const port = await getEphemeralPort();
-  const bindAddr = `127.0.0.1:${port}`;
   const cassettePath = path.resolve(options.cassette);
 
-  const args = ["replay", "--cassette", cassettePath, "--bind", bindAddr];
-  if (typeof options.chaosRateLimitProb === "number") {
-    args.push("--chaos-profile", "http-429", "--chaos-probability", String(options.chaosRateLimitProb));
+  const args = [
+    "replay",
+    "--cassette",
+    cassettePath,
+    "--bind",
+    "127.0.0.1:0",
+    "--print-bind-addr",
+  ];
+
+  const chaosProfile =
+    options.chaosProfile ?? (typeof options.chaosRateLimitProb === "number" ? "http-429" : undefined);
+  const chaosProbability =
+    options.chaosProbability ??
+    (options.chaosProfile === undefined ? options.chaosRateLimitProb : undefined);
+
+  appendChaosArgs(args, {
+    chaosProfile,
+    chaosProbability,
+    chaosSeed: options.chaosSeed,
+    chaosDelayMs: options.chaosDelayMs,
+    chaosKeepRatio: options.chaosKeepRatio,
+    chaosField: options.chaosField,
+  });
+
+  for (const pattern of options.redactRegex ?? []) {
+    args.push("--redact-regex", pattern);
   }
 
   const child = spawn(bin, args, {
@@ -130,29 +313,33 @@ export async function withChronosTrace<T>(
 
   let stderrLog = "";
   child.stderr?.on("data", (chunk: Buffer) => {
-    stderrLog += chunk.toString();
+    stderrLog = appendBounded(stderrLog, chunk.toString("utf8"));
   });
 
   const prevOpenAi = process.env.OPENAI_BASE_URL;
   const prevAnthropic = process.env.ANTHROPIC_BASE_URL;
   const prevMcp = process.env.CHRONOSTRACE_MCP_PROXY;
 
-  const baseUrl = `http://${bindAddr}`;
-  const ctx: ChronosTraceContext = {
-    baseUrl,
-    openAiBaseUrl: `${baseUrl}/v1`,
-    mcpHttpUrl: `${baseUrl}/mcp/call`,
-    cassettePath,
-  };
-
-  if (options.injectEnv === true) {
-    process.env.OPENAI_BASE_URL = ctx.openAiBaseUrl;
-    process.env.ANTHROPIC_BASE_URL = ctx.baseUrl;
-    process.env.CHRONOSTRACE_MCP_PROXY = ctx.mcpHttpUrl;
-  }
-
   try {
-    await waitForPortReady(port, child);
+    const startupTimeoutMs = options.startupTimeoutMs ?? 6000;
+    const { host, port, bindAddr } = await waitForBindAddress(child, startupTimeoutMs);
+    await waitForPortReady(host, port, child, Math.min(2000, startupTimeoutMs));
+
+    const baseUrl = `http://${bindAddr}`;
+    const ctx: ChronosTraceContext = {
+      baseUrl,
+      openAiBaseUrl: `${baseUrl}/v1`,
+      anthropicBaseUrl: baseUrl,
+      mcpHttpUrl: `${baseUrl}/mcp/call`,
+      cassettePath,
+    };
+
+    if (options.injectEnv === true) {
+      process.env.OPENAI_BASE_URL = ctx.openAiBaseUrl;
+      process.env.ANTHROPIC_BASE_URL = ctx.anthropicBaseUrl;
+      process.env.CHRONOSTRACE_MCP_PROXY = ctx.mcpHttpUrl;
+    }
+
     return await fn(ctx);
   } catch (err) {
     if (stderrLog.trim()) {
@@ -173,26 +360,18 @@ export async function withChronosTrace<T>(
       else process.env.CHRONOSTRACE_MCP_PROXY = prevMcp;
     }
 
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 1000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    await stopChildCleanly(child);
   }
 }
 
-export interface McpStdioOptions {
+export interface McpStdioOptions extends ChaosOptions {
   cassette: string;
   mode?: "replay" | "record" | "passthrough";
   similarityThreshold?: number;
   simulateLatency?: boolean;
+  /** Convenience shorthand for `chaosProfile: "service-503"` and `chaosProbability`. */
   chaosServiceOutageProb?: number;
+  redactRegex?: string[];
   requestTimeoutMs?: number;
   childCommand?: string[];
 }
@@ -210,6 +389,8 @@ export interface JsonRpcResponse<T = unknown> {
 
 export class McpStdioTestClient {
   private child: ChildProcess | null = null;
+  private rl: readline.Interface | null = null;
+  private stderrLog = "";
   private nextId = 1;
   private pending = new Map<
     number | string,
@@ -221,6 +402,15 @@ export class McpStdioTestClient {
   >();
 
   constructor(private readonly options: McpStdioOptions) {}
+
+  private rejectAllPending(reason: string): void {
+    const suffix = this.stderrLog.trim() ? `\n[mcp-wrap stderr]:\n${this.stderrLog}` : "";
+    for (const [, handler] of this.pending) {
+      clearTimeout(handler.timer);
+      handler.reject(new Error(`${reason}${suffix}`));
+    }
+    this.pending.clear();
+  }
 
   async start(): Promise<void> {
     const bin = resolveChronosTraceBinary();
@@ -237,21 +427,50 @@ export class McpStdioTestClient {
     if (this.options.simulateLatency) {
       args.push("--simulate-latency");
     }
-    if (typeof this.options.chaosServiceOutageProb === "number") {
-      args.push("--chaos-profile", "service-503", "--chaos-probability", String(this.options.chaosServiceOutageProb));
+
+    const chaosProfile =
+      this.options.chaosProfile ??
+      (typeof this.options.chaosServiceOutageProb === "number" ? "service-503" : undefined);
+    const chaosProbability =
+      this.options.chaosProbability ??
+      (this.options.chaosProfile === undefined ? this.options.chaosServiceOutageProb : undefined);
+
+    appendChaosArgs(args, {
+      chaosProfile,
+      chaosProbability,
+      chaosSeed: this.options.chaosSeed,
+      chaosDelayMs: this.options.chaosDelayMs,
+      chaosKeepRatio: this.options.chaosKeepRatio,
+      chaosField: this.options.chaosField,
+    });
+
+    for (const pattern of this.options.redactRegex ?? []) {
+      args.push("--redact-regex", pattern);
     }
+
     if (this.options.childCommand && this.options.childCommand.length > 0) {
       args.push("--", ...this.options.childCommand);
     }
 
-    this.child = spawn(bin, args, {
+    this.stderrLog = "";
+    const proc = spawn(bin, args, {
       stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.child = proc;
+
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      this.stderrLog = appendBounded(this.stderrLog, chunk.toString("utf8"));
+    });
+
+    proc.on("error", (err) => {
+      this.rejectAllPending(`Failed to spawn chronostrace mcp-wrap: ${err.message}`);
     });
 
     const rl = readline.createInterface({
-      input: this.child.stdout!,
+      input: proc.stdout!,
       crlfDelay: Infinity,
     });
+    this.rl = rl;
 
     rl.on("line", (line) => {
       const trimmed = line.trim();
@@ -265,16 +484,14 @@ export class McpStdioTestClient {
           handler.resolve(msg);
         }
       } catch {
-        // Ignore non-JSON lines
+        // Ignore non-JSON lines on stdout.
       }
     });
 
-    this.child.on("exit", (code) => {
-      for (const [, handler] of this.pending) {
-        clearTimeout(handler.timer);
-        handler.reject(new Error(`chronostrace mcp-wrap exited prematurely with code ${code}`));
-      }
-      this.pending.clear();
+    proc.on("exit", (code, signal) => {
+      this.rejectAllPending(
+        `chronostrace mcp-wrap exited prematurely (code=${code}, signal=${signal})`
+      );
     });
   }
 
@@ -292,8 +509,8 @@ export class McpStdioTestClient {
     method: string,
     params?: Record<string, unknown>
   ): Promise<JsonRpcResponse<T>> {
-    if (!this.child || !this.child.stdin) {
-      throw new Error("McpStdioTestClient has not been started. Call await client.start() first.");
+    if (!this.child || !this.child.stdin || this.child.exitCode !== null) {
+      throw new Error("McpStdioTestClient is not running. Call await client.start() first.");
     }
 
     const id = this.nextId++;
@@ -330,18 +547,10 @@ export class McpStdioTestClient {
     if (!this.child) return;
     const proc = this.child;
     this.child = null;
+    this.rl?.close();
+    this.rl = null;
     proc.stdin?.end();
-    proc.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        proc.kill("SIGKILL");
-        resolve();
-      }, 1000);
-      proc.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    await stopChildCleanly(proc);
   }
 }
 
@@ -362,8 +571,21 @@ export function diffCassettes(
     { encoding: "utf-8" }
   );
 
-  if (!result.stdout) {
-    throw new Error(`chronostrace diff failed: ${result.stderr || result.error?.message}`);
+  if (result.error) {
+    throw new Error(`Failed to execute chronostrace diff: ${result.error.message}`);
+  }
+  // `chronostrace diff` exits 0 when compatible, 2 when trajectory regressions
+  // breach the failure threshold (emitting the JSON report on stdout), and 1 on
+  // operational/I/O errors (with diagnostics on stderr and empty stdout).
+  if (!result.stdout.trim()) {
+    throw new Error(
+      `chronostrace diff failed (exit ${result.status}): ${result.stderr || "empty output"}`
+    );
+  }
+  if (result.status !== 0 && result.status !== 2) {
+    throw new Error(
+      `chronostrace diff failed with exit code ${result.status}: ${result.stderr || result.stdout}`
+    );
   }
 
   const report = JSON.parse(result.stdout) as TrajectoryDiffReport;
@@ -409,7 +631,7 @@ function fnv1a64(input: string): bigint {
 }
 
 /**
- * Selaras dengan `chronostrace_core::simhash::compute_simhash` (Unicode-aware alphanumeric + lowercase).
+ * Matches `chronostrace_core::simhash::compute_simhash` (Unicode-aware alphanumeric + lowercase).
  */
 export function computeSimHashHex(text: string): string {
   const normalized = text
@@ -453,21 +675,71 @@ export function computeSimHashHex(text: string): string {
   return fingerprint.toString(16).padStart(16, "0");
 }
 
+function extractPromptFromLlmRequest(req: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (typeof req.instructions === "string" && req.instructions.length > 0) {
+    parts.push(req.instructions);
+  }
+  if (typeof req.system === "string" && req.system.length > 0) {
+    parts.push(req.system);
+  } else if (Array.isArray(req.system)) {
+    for (const block of req.system) {
+      if (block && typeof block === "object" && typeof (block as Record<string, unknown>).text === "string") {
+        parts.push((block as Record<string, unknown>).text as string);
+      }
+    }
+  }
+  if (Array.isArray(req.messages)) {
+    for (const m of req.messages) {
+      if (!m || typeof m !== "object") continue;
+      const content = (m as Record<string, unknown>).content;
+      if (typeof content === "string" && content.length > 0) {
+        parts.push(content);
+      } else if (Array.isArray(content)) {
+        for (const item of content) {
+          if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.text === "string" && rec.text.length > 0) {
+              parts.push(rec.text);
+            } else if (typeof rec.content === "string" && rec.content.length > 0) {
+              parts.push(rec.content);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (typeof req.input === "string" && req.input.length > 0) {
+    parts.push(req.input);
+  }
+  return parts.join("\n");
+}
+
 export interface RecordedTurnInput {
   kind: InteractionKind;
   requestPayload: Record<string, unknown>;
   responsePayload: Record<string, unknown>;
   recordedLatencyMs?: number;
+  responseStatus?: number;
+  responseHeaders?: Record<string, string>;
 }
 
 export class CassetteBuilder {
   private nodes: Array<Record<string, unknown>> = [];
   private lastNodeId: string | null = null;
+  private readonly similarityThreshold: number;
 
-  constructor(
-    private readonly cassetteId: string,
-    private readonly similarityThreshold = 0.85
-  ) {}
+  constructor(private readonly cassetteId: string, similarityThreshold = 0.85) {
+    if (!cassetteId.trim()) {
+      throw new RangeError("CassetteBuilder requires a non-empty cassetteId.");
+    }
+    if (!Number.isFinite(similarityThreshold) || similarityThreshold < 0.5 || similarityThreshold > 1.0) {
+      throw new RangeError(
+        `similarityThreshold must be finite and within [0.5, 1.0], got ${similarityThreshold}`
+      );
+    }
+    this.similarityThreshold = similarityThreshold;
+  }
 
   addTurn(input: RecordedTurnInput): this {
     const req = { ...input.requestPayload };
@@ -479,11 +751,7 @@ export class CassetteBuilder {
     let structuralTools: unknown = null;
 
     if (input.kind === "LlmCompletion") {
-      const messages = Array.isArray(req.messages) ? req.messages : [];
-      promptText = messages
-        .map((m: Record<string, unknown>) => (typeof m?.content === "string" ? m.content : ""))
-        .filter(Boolean)
-        .join("\n");
+      promptText = extractPromptFromLlmRequest(req);
       structuralTools = req.tools ?? req.params ?? null;
     } else if (input.kind === "McpToolCall") {
       const method = typeof req.method === "string" ? req.method : "";
@@ -497,7 +765,7 @@ export class CassetteBuilder {
     const promptSimhash = computeSimHashHex(promptText);
     const nodeId = `node_${String(this.nodes.length + 1).padStart(4, "0")}_${exactRequestHash.slice(0, 8)}`;
 
-    this.nodes.push({
+    const node: Record<string, unknown> = {
       node_id: nodeId,
       parent_id: this.lastNodeId,
       kind: input.kind,
@@ -507,12 +775,24 @@ export class CassetteBuilder {
       request_payload: req,
       response_payload: input.responsePayload,
       recorded_latency_ms: input.recordedLatencyMs ?? 15,
-    });
+    };
+    if (input.responseStatus !== undefined) {
+      node.response_status = input.responseStatus;
+    }
+    if (input.responseHeaders !== undefined) {
+      node.response_headers = input.responseHeaders;
+    }
 
+    this.nodes.push(node);
     this.lastNodeId = nodeId;
     return this;
   }
 
+  /**
+   * Serializes the synthetic cassette structure. Because `CassetteBuilder` does
+   * not execute the Rust secret scrubber, `metadata.scrubbed` is set to `false`
+   * unless processed through `chronostrace` record/verify workflows.
+   */
   toJSON(): Record<string, unknown> {
     return {
       version: "1.0",
@@ -520,8 +800,8 @@ export class CassetteBuilder {
       metadata: {
         created_at: new Date().toISOString(),
         similarity_threshold: this.similarityThreshold,
-        scrubbed: true,
-        scrubber_policy_version: "ts-builder-1.0",
+        scrubbed: false,
+        scrubber_policy_version: "none",
         redaction_count: 0,
       },
       nodes: this.nodes,
@@ -531,8 +811,13 @@ export class CassetteBuilder {
   saveToFile(filePath: string): string {
     const resolved = path.resolve(filePath);
     mkdirSync(path.dirname(resolved), { recursive: true });
-    const tmpPath = `${resolved}.${process.pid}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(this.toJSON(), null, 2), "utf8");
+    const suffix = randomBytes(8).toString("hex");
+    const tmpPath = `${resolved}.${process.pid}.${suffix}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify(this.toJSON(), null, 2), {
+      encoding: "utf8",
+      flag: "wx",
+      mode: 0o600,
+    });
     renameSync(tmpPath, resolved);
     return resolved;
   }

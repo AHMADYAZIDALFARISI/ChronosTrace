@@ -296,4 +296,38 @@ describe("ChronosTrace Multi-Turn Agent Replay & Chaos Fault Injection Suite", (
     expect(report.steps[1].argument_deltas[0].baseline_value).toBe(50.0);
     expect(report.steps[1].argument_deltas[0].candidate_value).toBe(500.0);
   });
+
+  it("6. Exposes anthropicBaseUrl, marks synthetic cassettes unscrubbed, and validates diff errors", async () => {
+    const built = new CassetteBuilder("unscrubbed_check", 0.85).toJSON();
+    expect((built.metadata as Record<string, unknown>).scrubbed).toBe(false);
+    expect(() => new CassetteBuilder("bad_thresh", 0.2)).toThrow(RangeError);
+    expect(() =>
+      diffCassettes(mcpCassettePath, path.join(tempDir, "does_not_exist.ctrace"))
+    ).toThrow(/failed/);
+
+    await withChronosTrace(
+      {
+        cassette: llmCassettePath,
+        chaosProfile: "service-503",
+        chaosProbability: 1.0,
+        chaosSeed: 7,
+      },
+      async (ctx) => {
+        expect(ctx.anthropicBaseUrl).toBe(ctx.baseUrl);
+        const res = await fetch(`${ctx.openAiBaseUrl}/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "gpt-4o",
+            messages: [
+              { role: "system", content: SYSTEM_PROMPT_V1 },
+              { role: "user", content: USER_PROMPT },
+            ],
+            tools: AGENT_TOOLS,
+          }),
+        });
+        expect(res.status).toBe(503);
+      }
+    );
+  });
 });

@@ -9,16 +9,40 @@ description = "Deterministic VCR replay, semantic cassette matching, and chaos f
 readme = "../../README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
+keywords = [
+    "llm",
+    "mcp",
+    "testing",
+    "pytest",
+    "vcr",
+    "replay",
+    "chaos-engineering",
+    "determinism",
+]
 dependencies = [
     "pytest>=7.4.0",
 ]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Framework :: Pytest",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/AHMADYAZIDALFARISI/ChronosTrace"
+Repository = "https://github.com/AHMADYAZIDALFARISI/ChronosTrace"
+Documentation = "https://github.com/AHMADYAZIDALFARISI/ChronosTrace#readme"
+Issues = "https://github.com/AHMADYAZIDALFARISI/ChronosTrace/issues"
+Changelog = "https://github.com/AHMADYAZIDALFARISI/ChronosTrace/blob/master/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = [
