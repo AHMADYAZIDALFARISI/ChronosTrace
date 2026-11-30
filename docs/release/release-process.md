@@ -24,7 +24,7 @@ ChronosTrace's automated release pipeline lives in [`.github/workflows/release.y
 
 1. Verify all CI jobs on `master` are green (`lint-and-schema`, `supply-chain-audit`, `msrv-check`, `rust-test-matrix`, `sdk-python-e2e`, `sdk-typescript-e2e`).
 2. Bump versions consistently in:
-   - Root `Cargo.toml` (`[workspace.package].version`)
+   - Root `Cargo.toml` (`[workspace.package].version`) and internal path dependency versions in `crates/chronostrace-proxy/Cargo.toml` and `crates/chronostrace-cli/Cargo.toml`
    - `sdks/python/pyproject.toml` and `sdks/python/pytest_chronostrace/__init__.py`
    - `sdks/typescript/package.json` (run `npm install --package-lock-only` in `sdks/typescript/` so `package-lock.json` stays synced)
 3. Update `CHANGELOG.md` moving `[Unreleased]` entries under the new version heading and date.
