@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use simhash::{compute_simhash, normalized_token_count, simhash_similarity};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -522,7 +521,9 @@ impl Cassette {
         let req_hash = sha256_canonical_json(request_payload);
 
         if let Some(exact_node) = self.nodes.iter().find(|n| {
-            &n.parent_id == parent_id && &n.kind == kind && n.exact_request_hash == req_hash
+            &n.parent_id == parent_id
+                && &n.kind == kind
+                && n.exact_request_hash.eq_ignore_ascii_case(&req_hash)
         }) {
             return Ok(MatchResult::Exact(exact_node));
         }
@@ -530,21 +531,26 @@ impl Cassette {
         let tool_hash = sha256_canonical_json(structural_tool_payload);
         let safety_hash = compute_safety_critical_hash(request_payload);
 
+        // Most siblings share tools but differ in safety-critical values.
+        // Reject by the stored safety digest first. For legacy nodes, defer
+        // reconstructing it until the cheap structural checks have passed.
+        let eligible = |node: &TraceNode| {
+            if &node.parent_id != parent_id || &node.kind != kind {
+                return false;
+            }
+            if node.safety_critical_hash.is_empty() {
+                same_digest(&node.structural_tool_hash, &tool_hash)
+                    && compute_safety_critical_hash(&node.request_payload) == safety_hash
+            } else {
+                node.safety_critical_hash.eq_ignore_ascii_case(&safety_hash)
+                    && same_digest(&node.structural_tool_hash, &tool_hash)
+            }
+        };
+
         if *kind == InteractionKind::McpToolCall {
-            // Never treat a null structural payload as a wildcard fallback across
-            // distinct MCP methods, and always enforce safety_critical_hash.
+            // A null tool payload must never act as a wildcard.
             if !structural_tool_payload.is_null() {
-                if let Some(mcp_node) = self.nodes.iter().find(|n| {
-                    let node_safety: Cow<'_, str> = if n.safety_critical_hash.is_empty() {
-                        Cow::Owned(compute_safety_critical_hash(&n.request_payload))
-                    } else {
-                        Cow::Borrowed(n.safety_critical_hash.as_str())
-                    };
-                    &n.parent_id == parent_id
-                        && &n.kind == kind
-                        && n.structural_tool_hash == tool_hash
-                        && node_safety.as_ref() == safety_hash.as_str()
-                }) {
+                if let Some(mcp_node) = self.nodes.iter().find(|node| eligible(node)) {
                     return Ok(MatchResult::Exact(mcp_node));
                 }
             }
@@ -561,17 +567,7 @@ impl Cassette {
         let mut best_candidate: Option<(&TraceNode, f64)> = None;
 
         for node in &self.nodes {
-            let node_safety: Cow<'_, str> = if node.safety_critical_hash.is_empty() {
-                Cow::Owned(compute_safety_critical_hash(&node.request_payload))
-            } else {
-                Cow::Borrowed(node.safety_critical_hash.as_str())
-            };
-
-            if &node.parent_id == parent_id
-                && &node.kind == kind
-                && node.structural_tool_hash == tool_hash
-                && node_safety.as_ref() == safety_hash.as_str()
-            {
+            if eligible(node) {
                 let Ok(recorded_simhash) = u64::from_str_radix(&node.prompt_simhash, 16) else {
                     continue;
                 };
@@ -661,6 +657,12 @@ fn create_unique_temp_file(target_path: &Path) -> Result<(fs::File, PathBuf), st
         std::io::ErrorKind::AlreadyExists,
         "failed to allocate unique temporary cassette file",
     ))
+}
+
+// Recorded hashes are normally lowercase. Keep byte equality as the fast
+// path for repeated tool and safety hashes in large sibling groups.
+fn same_digest(a: &str, b: &str) -> bool {
+    a == b || a.eq_ignore_ascii_case(b)
 }
 
 fn is_hex_len(s: &str, expected_len: usize) -> bool {
@@ -1020,6 +1022,15 @@ mod tests {
 
     #[test]
     fn matches_exact_and_fuzzy_prompt_but_blocks_amount_mutation() {
+        check_refund_replay(false);
+    }
+
+    #[test]
+    fn uppercase_hashes_preserve_exact_fuzzy_and_amount_guard() {
+        check_refund_replay(true);
+    }
+
+    fn check_refund_replay(uppercase: bool) {
         let mut cassette = Cassette::new("test_cassette", 0.80);
         let tools = json!([{"name": "issue_refund"}]);
         let p_base = "You are a helpful refund agent for AcmeShop. Verify order ORD-900 for $50.";
@@ -1039,6 +1050,14 @@ mod tests {
             resp,
             100,
         );
+
+        if uppercase {
+            let node = &mut cassette.nodes[0];
+            node.exact_request_hash.make_ascii_uppercase();
+            node.structural_tool_hash.make_ascii_uppercase();
+            node.safety_critical_hash.make_ascii_uppercase();
+            cassette.validate_dag().unwrap();
+        }
 
         let res_exact = cassette
             .match_request(
@@ -1129,6 +1148,74 @@ mod tests {
                 &b
             )
             .is_err());
+    }
+
+    #[test]
+    fn uppercase_mcp_hashes_allow_rpc_id_changes_but_keep_argument_guard() {
+        let mut cassette = Cassette::new("mcp_hex", 0.8);
+        let params = json!({"name": "refund", "arguments": {"amount": 50}});
+        let mut request =
+            json!({"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": params});
+        let kind = InteractionKind::McpToolCall;
+        cassette.record_node(
+            None,
+            kind,
+            "tools/call",
+            &params,
+            request.clone(),
+            json!({}),
+            1,
+        );
+        let node = &mut cassette.nodes[0];
+        node.structural_tool_hash.make_ascii_uppercase();
+        node.safety_critical_hash.make_ascii_uppercase();
+        cassette.validate_dag().unwrap();
+
+        request["id"] = json!(2);
+        let replay = |req: &Value| cassette.match_request(&None, &kind, "tools/call", &params, req);
+        assert!(matches!(replay(&request), Ok(MatchResult::Exact(_))));
+        request["params"]["arguments"]["amount"] = json!(500);
+        assert!(matches!(
+            replay(&request),
+            Err(TraceError::ReplayMiss { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_mcp_nodes_recompute_safety_and_require_matching_tools() {
+        let mut cassette = Cassette::new("legacy_mcp", 0.8);
+        let params = json!({"name": "refund", "arguments": {"amount": 50}});
+        let mut request =
+            json!({"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": params});
+        let kind = InteractionKind::McpToolCall;
+        cassette.record_node(
+            None,
+            kind,
+            "tools/call",
+            &params,
+            request.clone(),
+            json!({}),
+            1,
+        );
+        cassette.nodes[0].safety_critical_hash.clear();
+        cassette.validate_dag().unwrap();
+        request["id"] = json!(2);
+        let replay = |tools: &Value, req: &Value| {
+            cassette.match_request(&None, &kind, "tools/call", tools, req)
+        };
+        assert!(matches!(
+            replay(&params, &request),
+            Ok(MatchResult::Exact(_))
+        ));
+        assert!(matches!(
+            replay(&json!({"name": "other"}), &request),
+            Err(TraceError::ReplayMiss { .. })
+        ));
+        request["params"]["arguments"]["amount"] = json!(500);
+        assert!(matches!(
+            replay(&params, &request),
+            Err(TraceError::ReplayMiss { .. })
+        ));
     }
 
     #[test]

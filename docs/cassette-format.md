@@ -2,6 +2,8 @@
 
 ChronosTrace cassettes are UTF-8 YAML (or valid JSON, as a YAML subset) files validated against [`schemas/ctrace-v1.schema.json`](../schemas/ctrace-v1.schema.json) (JSON Schema Draft 2020-12).
 
+Hexadecimal digest fields accept upper- and lowercase ASCII. Replay and trajectory diff compare their values independent of case. Payload text, tool names and node IDs retain their original case.
+
 ## Top-Level Structure
 
 | Field | Type | Required | Description |

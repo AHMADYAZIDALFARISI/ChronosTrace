@@ -432,7 +432,9 @@ fn select_best_candidate<'a>(
             (Some(bs), Some(cs)) => (simhash_similarity(bs, cs) * 1_000_000.0) as i64,
             _ => 0,
         };
-        let tier = if cand.structural_tool_hash == base.structural_tool_hash
+        let tier = if cand
+            .structural_tool_hash
+            .eq_ignore_ascii_case(&base.structural_tool_hash)
             && cand_fp.safety_hash == base_fp.safety_hash
         {
             2u8
@@ -541,7 +543,10 @@ fn compare_node_pair(
             )
         } else if base_req_hash == cand_req_hash && base_resp_hash == cand_resp_hash {
             (DiffKind::Identical, None)
-        } else if base.structural_tool_hash != cand.structural_tool_hash {
+        } else if !base
+            .structural_tool_hash
+            .eq_ignore_ascii_case(&cand.structural_tool_hash)
+        {
             if base.kind == InteractionKind::LlmCompletion {
                 (DiffKind::ToolSchemaMutated, None)
             } else {
@@ -781,6 +786,13 @@ mod tests {
         assert_eq!(report.steps[0].kind, DiffKind::PromptDriftReconciled);
         assert_eq!(report.steps[1].kind, DiffKind::ToolArgumentMutated);
         assert!(!report.is_compatible());
+
+        candidate.nodes[0]
+            .structural_tool_hash
+            .make_ascii_uppercase();
+        let mixed = diff_cassettes(&baseline, &candidate);
+        assert_eq!(mixed.steps[0].kind, DiffKind::PromptDriftReconciled);
+        assert_eq!(mixed.steps[1].kind, DiffKind::ToolArgumentMutated);
     }
 
     fn mcp_call(name: &str, args: Value) -> (Value, Value) {
