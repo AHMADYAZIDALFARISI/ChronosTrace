@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use simhash::{compute_simhash, normalized_token_count, simhash_similarity};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -532,21 +531,26 @@ impl Cassette {
         let tool_hash = sha256_canonical_json(structural_tool_payload);
         let safety_hash = compute_safety_critical_hash(request_payload);
 
+        // Most siblings share tools but differ in safety-critical values.
+        // Reject by the stored safety digest first. For legacy nodes, defer
+        // reconstructing it until the cheap structural checks have passed.
+        let eligible = |node: &TraceNode| {
+            if &node.parent_id != parent_id || &node.kind != kind {
+                return false;
+            }
+            if node.safety_critical_hash.is_empty() {
+                same_digest(&node.structural_tool_hash, &tool_hash)
+                    && compute_safety_critical_hash(&node.request_payload) == safety_hash
+            } else {
+                node.safety_critical_hash.eq_ignore_ascii_case(&safety_hash)
+                    && same_digest(&node.structural_tool_hash, &tool_hash)
+            }
+        };
+
         if *kind == InteractionKind::McpToolCall {
-            // Never treat a null structural payload as a wildcard fallback across
-            // distinct MCP methods, and always enforce safety_critical_hash.
+            // A null tool payload must never act as a wildcard.
             if !structural_tool_payload.is_null() {
-                if let Some(mcp_node) = self.nodes.iter().find(|n| {
-                    let node_safety: Cow<'_, str> = if n.safety_critical_hash.is_empty() {
-                        Cow::Owned(compute_safety_critical_hash(&n.request_payload))
-                    } else {
-                        Cow::Borrowed(n.safety_critical_hash.as_str())
-                    };
-                    &n.parent_id == parent_id
-                        && &n.kind == kind
-                        && same_digest(&n.structural_tool_hash, &tool_hash)
-                        && same_digest(&node_safety, &safety_hash)
-                }) {
+                if let Some(mcp_node) = self.nodes.iter().find(|node| eligible(node)) {
                     return Ok(MatchResult::Exact(mcp_node));
                 }
             }
@@ -563,17 +567,7 @@ impl Cassette {
         let mut best_candidate: Option<(&TraceNode, f64)> = None;
 
         for node in &self.nodes {
-            let node_safety: Cow<'_, str> = if node.safety_critical_hash.is_empty() {
-                Cow::Owned(compute_safety_critical_hash(&node.request_payload))
-            } else {
-                Cow::Borrowed(node.safety_critical_hash.as_str())
-            };
-
-            if &node.parent_id == parent_id
-                && &node.kind == kind
-                && same_digest(&node.structural_tool_hash, &tool_hash)
-                && same_digest(&node_safety, &safety_hash)
-            {
+            if eligible(node) {
                 let Ok(recorded_simhash) = u64::from_str_radix(&node.prompt_simhash, 16) else {
                     continue;
                 };
@@ -1183,6 +1177,43 @@ mod tests {
         request["params"]["arguments"]["amount"] = json!(500);
         assert!(matches!(
             replay(&request),
+            Err(TraceError::ReplayMiss { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_mcp_nodes_recompute_safety_and_require_matching_tools() {
+        let mut cassette = Cassette::new("legacy_mcp", 0.8);
+        let params = json!({"name": "refund", "arguments": {"amount": 50}});
+        let mut request =
+            json!({"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": params});
+        let kind = InteractionKind::McpToolCall;
+        cassette.record_node(
+            None,
+            kind,
+            "tools/call",
+            &params,
+            request.clone(),
+            json!({}),
+            1,
+        );
+        cassette.nodes[0].safety_critical_hash.clear();
+        cassette.validate_dag().unwrap();
+        request["id"] = json!(2);
+        let replay = |tools: &Value, req: &Value| {
+            cassette.match_request(&None, &kind, "tools/call", tools, req)
+        };
+        assert!(matches!(
+            replay(&params, &request),
+            Ok(MatchResult::Exact(_))
+        ));
+        assert!(matches!(
+            replay(&json!({"name": "other"}), &request),
+            Err(TraceError::ReplayMiss { .. })
+        ));
+        request["params"]["arguments"]["amount"] = json!(500);
+        assert!(matches!(
+            replay(&params, &request),
             Err(TraceError::ReplayMiss { .. })
         ));
     }
