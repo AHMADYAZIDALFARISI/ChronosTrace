@@ -528,10 +528,8 @@ fn compare_node_pair(
         );
     }
 
-    let only_prompt_fields_changed = !argument_deltas.is_empty()
-        && argument_deltas
-            .iter()
-            .all(|d| is_prompt_delta_path(&d.path));
+    let only_prompt_fields_changed = base_req_hash != cand_req_hash
+        && crate::prompt::text_edit(&base.request_payload, &cand.request_payload);
 
     let (kind, topology_reason) =
         if base.kind != cand.kind || base_fp.target_name != cand_fp.target_name {
@@ -585,13 +583,6 @@ fn compare_node_pair(
         argument_deltas,
         response_deltas,
     }
-}
-
-fn is_prompt_delta_path(path: &str) -> bool {
-    path.starts_with("request.messages")
-        || path.starts_with("request.input")
-        || path.starts_with("request.system")
-        || path.starts_with("request.instructions")
 }
 
 /// Extracts a human-readable target name (e.g. `llm:gpt-4o`, `mcp:tools/call(verify_order)`).

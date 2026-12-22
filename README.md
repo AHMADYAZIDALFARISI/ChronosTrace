@@ -11,6 +11,16 @@
 
 ChronosTrace records multi-turn LLM completions (JSON and SSE streams) and MCP JSON-RPC 2.0 interactions into content-addressed, schema-validated `.ctrace` cassettes, then replays them deterministically offline in CI. It is implemented in pure-Rust crates (`rustls`, zero OpenSSL dependency) with thin Python (`pytest-chronostrace`) and TypeScript (`@chronostrace/test`) test harnesses.
 
+## Check an agent change before merging
+
+From a source checkout, run the same fixture on both sides for a passing smoke test. Replace the second path with a candidate recording to catch changes.
+
+```sh
+cargo run --locked -p chronostrace-cli -- check tests/fixtures/valid_llm_mcp_workflow.ctrace tests/fixtures/valid_llm_mcp_workflow.ctrace --max-step-increase-ms 25
+```
+
+Use `--format html > report.html` for a self-contained offline report or `--format json` for CI. [Try a failing MCP example and the Python and TypeScript integrations](docs/guides/regression-checks.md).
+
 ## What ChronosTrace Is (and Is Not)
 
 - **Is:** A deterministic replay proxy, MCP `stdio`/HTTP interceptor, DAG trajectory differ, seeded chaos injector, and best-effort secret scrubber for testing LLM/MCP applications offline.

@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Offline regression checks with optional strict wording and step/total latency budgets, terminal, JSON and standalone HTML reports, and Python and TypeScript helpers.
+
+### Fixed
+- Restrict fuzzy LLM replay and prompt reconciliation to paired text edits. Structural changes such as message roles and model selection now require a new recording. Existing cassette files remain readable.
+
 ## [0.2.0] - 2026-11-30
 
 ### Security

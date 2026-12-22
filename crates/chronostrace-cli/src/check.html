@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Regression report · ChronosTrace</title>
+<style>
+:root{color-scheme:dark;--muted:#a6b6d1;--blue:#559aff;--line:#293950}
+body{margin:0;background:#080e19;color:#f0f6ff;font:16px system-ui}
+main{max-width:1020px;margin:auto;padding:4vw}
+header,section,nav,footer{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+header,footer{justify-content:space-between;color:var(--muted);font:13px monospace}
+header strong{color:white;font:700 20px system-ui;letter-spacing:-1px}
+svg{vertical-align:middle;margin-right:10px}
+h1{font-size:clamp(30px,5vw,56px);letter-spacing:-.05em;margin:48px 0 24px}
+section{padding:24px;background:linear-gradient(115deg,#132f60,#101d31);border:1px solid #254774;border-radius:14px}
+section div{flex:1;min-width:140px;overflow-wrap:anywhere}
+small,footer{color:var(--muted)}
+b{display:block;font:600 22px monospace;margin-top:6px}
+nav{margin:30px 0 16px;gap:8px}
+button{border:1px solid var(--line);background:#101c30;border-radius:8px;color:white;padding:9px 14px;cursor:pointer}
+button[aria-pressed=true]{background:#1956de}
+button:disabled{opacity:.5;cursor:default}
+article{border-top:1px solid var(--line);display:grid;grid-template-columns:1fr 1.5fr 1fr 1fr;align-items:center;padding:18px 0;gap:12px;font:14px monospace}
+article small{display:block;margin-top:6px}
+i{display:block;height:5px;background:#8092af;border-radius:4px;margin:5px 0}
+i+i{background:var(--blue)}
+.bad{color:#ffab94}.good{color:#66e1bb}
+footer{border-top:1px solid var(--line);padding:18px 0}
+@media(max-width:720px){article{grid-template-columns:1fr 1fr;font-size:12px;overflow-wrap:anywhere}section{padding:16px}}
+</style>
+<main>
+<header><strong><svg width="34" height="34" viewBox="0 0 34 34" fill="none" stroke="#509dff" stroke-width="3"><path d="M29 9A14 14 0 1 0 29 25M17 7V17H33"/></svg>ChronosTrace</strong>OFFLINE / REGRESSION REPORT</header>
+<h1>Trajectory comparison</h1>
+<section id="stats"></section>
+<p id="policy"></p>
+<nav aria-label="Filter steps"><button aria-pressed="true">All steps</button><button>Blocked</button><button>Changed</button><button>Over step budget</button></nav>
+<small>Recorded duration in ms · Grey baseline / Blue candidate</small>
+<div id="list" aria-live="polite"></div>
+<footer><button id="prev">Previous</button><span id="count"></span><button id="next">Next</button></footer>
+</main>
+<script>
+const report=__REPORT__;
+const get=id=>document.getElementById(id);
+function add(parent,tag,text,cls=''){
+  const el=document.createElement(tag);
+  el.textContent=text;
+  el.className=cls;
+  parent.append(el);
+  return el;
+}
+function metric(label,value,cls){
+  const box=add(get('stats'),'div','');
+  add(box,'small',label);
+  add(box,'b',value,cls);
+}
+metric('Verdict',report.passed?'PASS':'FAIL',report.passed?'good':'bad');
+metric('Blocked steps',report.blocked_steps+' / '+report.steps.length);
+metric('Baseline sum',report.before_ms+' ms');
+metric('Candidate sum',report.after_ms+' ms',report.over_total?'bad':'');
+const budget=n=>n===null?'off':'+'+n+' ms';
+get('policy').textContent=(report.strict?'Strict':'Standard')+' · Step limit '+budget(report.max_step_increase_ms)+' · Total limit '+budget(report.max_total_increase_ms)+(report.over_total?' · Total limit exceeded':'');
+let page=0,rows=report.steps;
+const size=50;
+const peak=rows.reduce((v,r)=>Math.max(v,+r.before_ms,+r.after_ms),1);
+function render(){
+  const list=get('list');
+  list.replaceChildren();
+  if(!rows.length)add(list,'p','No steps match this filter.');
+  for(const r of rows.slice(page*size,(page+1)*size)){
+    const line=add(list,'article','');
+    add(add(line,'div','#'+r.step+' '+(r.failed?'BLOCK':'PASS'),r.failed?'bad':'good'),'small',r.interaction);
+    const kind=add(line,'div',r.kind.replace(/([a-z])([A-Z])/g,'$1 $2'));
+    add(kind,'small',r.reason||('Fields changed · '+r.request_changes+' in / '+r.response_changes+' out'));
+    const bars=add(line,'div','');
+    for(const ms of [r.before_ms,r.after_ms])add(bars,'i','').style.width=(100*ms/peak)+'%';
+    const timing=add(line,'div',r.before_ms+' → '+r.after_ms);
+    if(r.slow)add(timing,'small','Over budget','bad');
+  }
+  get('prev').disabled=page===0;
+  get('next').disabled=(page+1)*size>=rows.length;
+  get('count').textContent=rows.length+' steps · Page '+(page+1)+' of '+Math.max(1,Math.ceil(rows.length/size));
+}
+const filters=[()=>true,r=>r.failed,r=>r.kind!=='Identical',r=>r.slow];
+const buttons=document.querySelectorAll('nav button');
+buttons.forEach((button,i)=>button.onclick=()=>{
+  buttons.forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
+  page=0; rows=report.steps.filter(filters[i]); render();
+});
+get('prev').onclick=()=>{page--;render()};
+get('next').onclick=()=>{page++;render()};
+render();
+</script></html>

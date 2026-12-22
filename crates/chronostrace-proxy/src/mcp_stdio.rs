@@ -698,8 +698,7 @@ async fn run_bidirectional_child_proxy(
             }
             if dropped > 0 {
                 return Err(format!(
-                    "child MCP server exited before responding to {} pending request(s)",
-                    dropped
+                    "child MCP server exited before responding to {dropped} pending request(s)"
                 )
                 .into());
             }
