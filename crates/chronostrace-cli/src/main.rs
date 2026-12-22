@@ -1,3 +1,4 @@
+mod check;
 mod diff_render;
 
 use chronostrace_chaos::{ChaosEngine, ChaosProfile, FaultKind};
@@ -184,6 +185,8 @@ enum DiffFormatArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Gate behavioral regressions and optional latency budgets without exporting payloads
+    Check(check::Check),
     /// Start deterministic offline HTTP replay proxy (or live HTTP recorder) for LLM & MCP calls
     Replay {
         #[arg(short, long)]
@@ -472,6 +475,7 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         }
 
+        Commands::Check(args) => args.run(),
         Commands::Diff {
             baseline,
             candidate,

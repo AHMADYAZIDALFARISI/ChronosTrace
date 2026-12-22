@@ -2,6 +2,7 @@
 //! canonical JSON hashing, DAG validation, and graph-aware trajectory diffing.
 
 pub mod diff;
+mod prompt;
 pub mod simhash;
 
 use serde::{Deserialize, Serialize};
@@ -413,8 +414,7 @@ impl Cassette {
                 }
                 if !path.insert(id) {
                     return Err(TraceError::InvalidDag(format!(
-                        "Cycle detected in parent chain at node {}",
-                        id
+                        "Cycle detected in parent chain at node {id}"
                     )));
                 }
                 current = parent_of.get(id).copied().flatten();
@@ -571,6 +571,8 @@ impl Cassette {
                 && &node.kind == kind
                 && node.structural_tool_hash == tool_hash
                 && node_safety.as_ref() == safety_hash.as_str()
+                && *kind == InteractionKind::LlmCompletion
+                && prompt::text_edit(&node.request_payload, request_payload)
             {
                 let Ok(recorded_simhash) = u64::from_str_radix(&node.prompt_simhash, 16) else {
                     continue;

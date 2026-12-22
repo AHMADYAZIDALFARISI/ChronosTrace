@@ -181,3 +181,18 @@ def test_e2e_chaos_429_and_no_env_mutation(chronostrace: ChronosTraceContext | N
         },
     )
     assert status == 429
+
+
+def test_resolve_keeps_virtualenv_interpreter_directory(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Unix virtualenv symlink layout")
+    directory = tmp_path / "venv" / "bin"
+    directory.mkdir(parents=True)
+    interpreter = directory / "python"
+    interpreter.symlink_to(sys.executable)
+    binary = directory / "chronostrace"
+    binary.touch(mode=0o700)
+    monkeypatch.delenv("CHRONOSTRACE_BIN_PATH", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+    assert resolve_chronostrace_binary() == str(binary)

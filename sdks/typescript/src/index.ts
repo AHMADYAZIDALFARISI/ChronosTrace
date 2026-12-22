@@ -822,3 +822,58 @@ export class CassetteBuilder {
     return resolved;
   }
 }
+
+export interface RegressionReport {
+  version: 1;
+  passed: boolean;
+  blocked_steps: number;
+  over_total: boolean;
+  before_ms: string;
+  after_ms: string;
+  strict: boolean;
+  max_step_increase_ms: string | null;
+  max_total_increase_ms: string | null;
+  steps: Array<{
+    step: number;
+    interaction: InteractionKind;
+    kind: string;
+    reason: string | null;
+    failed: boolean;
+    slow: boolean;
+    before_ms: string;
+    after_ms: string;
+    request_changes: number;
+    response_changes: number;
+  }>;
+}
+
+/** Returns a payload-free report for both verdicts. Invalid input throws. */
+export function checkCassettes(
+  baseline: string, candidate: string,
+  options: {strict?: boolean; maxStepIncreaseMs?: number; maxTotalIncreaseMs?: number} = {},
+): RegressionReport {
+  const args = ["check", "--format", "json"];
+  if (options.strict) args.push("--strict");
+  for (const [flag, value] of [
+    ["--max-step-increase-ms", options.maxStepIncreaseMs],
+    ["--max-total-increase-ms", options.maxTotalIncreaseMs],
+  ] as const) {
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(flag + " must be a nonnegative safe integer");
+    }
+    args.push(flag, String(value));
+  }
+  const result = spawnSync(resolveChronosTraceBinary(), [...args, "--", baseline, candidate], {
+    encoding: "utf8", timeout: 120_000, maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0 && result.status !== 2) {
+    throw new Error("ChronosTrace check failed with exit " + result.status);
+  }
+  const report: RegressionReport = JSON.parse(result.stdout);
+  if (report.version !== 1 || report.passed !== (result.status === 0)) {
+    throw new Error("Unexpected ChronosTrace check response");
+  }
+  return report;
+}

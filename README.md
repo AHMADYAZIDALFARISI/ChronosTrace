@@ -11,6 +11,18 @@
 
 ChronosTrace records multi-turn LLM completions (JSON and SSE streams) and MCP JSON-RPC 2.0 interactions into content-addressed, schema-validated `.ctrace` cassettes, then replays them deterministically offline in CI. It is implemented in pure-Rust crates (`rustls`, zero OpenSSL dependency) with thin Python (`pytest-chronostrace`) and TypeScript (`@chronostrace/test`) test harnesses.
 
+## Check an agent change before merging
+
+From a source checkout, run the same fixture on both sides for a passing smoke test. Replace the second path with a candidate recording to catch changes.
+
+```sh
+cargo run --locked -p chronostrace-cli -- check tests/fixtures/valid_llm_mcp_workflow.ctrace tests/fixtures/valid_llm_mcp_workflow.ctrace --max-step-increase-ms 25
+```
+
+Use `--format html > report.html` for a self-contained offline report or `--format json` for CI. [Try a failing MCP example and the Python and TypeScript integrations](docs/guides/regression-checks.md).
+
+[Compare multi-agent folders in the terminal or desktop viewer](docs/guides/regression-checks.md#multi-agent-suites-and-local-viewers).
+
 ## What ChronosTrace Is (and Is Not)
 
 - **Is:** A deterministic replay proxy, MCP `stdio`/HTTP interceptor, DAG trajectory differ, seeded chaos injector, and best-effort secret scrubber for testing LLM/MCP applications offline.
@@ -53,6 +65,8 @@ flowchart LR
 6. **Best-Effort Secret Scrubbing (`1.3.0-entropy-regex-jwt-url`):** Redacts sensitive field/header names (while preserving LLM token usage counters), major provider tokens, PEM blocks, URL userinfo/query secrets, and high-entropy tokens (`>= 32` chars, Shannon entropy `>= 4.25` bits/char) with custom `--redact-regex` support.
 
 ## Installation & Distribution
+
+The checks, suite viewers and provider routes in this source tree target **0.3.0**. The 0.2.0 download examples below are for the previous stable release. Build all components from the same revision to use new commands.
 
 Official prebuilt artifacts are published on **[GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases)** with `SHA256SUMS`, a CycloneDX SBOM (`chronostrace-sbom.cdx.json`), and SLSA build provenance attestations:
 
@@ -101,6 +115,8 @@ cargo build --release --package chronostrace-cli
 ```
 
 ### 3. Record and Replay an HTTP LLM Endpoint
+
+See the [Gemini and Ollama routes](docs/compatibility.md#additional-provider-routes-source-builds) for header authentication, endpoint restrictions, and a local recording example.
 
 ```bash
 # Record against a local or upstream OpenAI/Anthropic-compatible server (Ctrl+C writes atomically)

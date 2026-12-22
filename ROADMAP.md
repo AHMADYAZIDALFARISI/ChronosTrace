@@ -12,13 +12,13 @@ This roadmap reflects the real engineering state of ChronosTrace without fabrica
 
 ## Near-Term (Next Milestones)
 
-1. **First Public Registry Release (`v0.2.0`):**
+1. **Release validation (`v0.3.0`):**
    - Run a full `workflow_dispatch` (`dry_run: true`) release validation across Linux (`x86_64`/`aarch64` musl), macOS (`x86_64`/`aarch64`), and Windows (`x86_64`).
    - Publish signed GitHub Releases, `pytest-chronostrace` wheels on PyPI (OIDC), `@chronostrace/test` + platform packages on npm (provenance), and Rust library crates on crates.io.
 2. **Nightly Continuous Fuzzing:**
    - Wire `fuzz/` (`fuzz_cassette_yaml`, `fuzz_sse_parser`, `fuzz_scrubber`) into scheduled GitHub Actions Linux nightly fuzzing with regression corpus archiving.
 3. **Extended Provider & MCP Coverage:**
-   - Optional Google Gemini REST endpoint (`/v1beta/models/*:generateContent` / `:streamGenerateContent`) record/replay adapter if demand warrants.
+   - Expand the Gemini and Ollama adapters with opt-in live compatibility tests and Ollama NDJSON coverage.
    - MCP Streamable HTTP SSE (`text/event-stream` responses from `/mcp`) session-header propagation tests.
 
 ## Long-Term Considerations

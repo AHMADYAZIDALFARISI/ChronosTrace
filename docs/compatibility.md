@@ -30,5 +30,30 @@
 
 ## Semantic Versioning & Compatibility Policy
 
-- While on `0.1.x`, public Rust crate APIs and CLI flags preserve backwards compatibility where feasible; breaking CLI or `.ctrace` schema changes require an explicit migration note in [`CHANGELOG.md`](../CHANGELOG.md).
+- While on `0.x`, public Rust crate APIs and CLI flags preserve backwards compatibility where feasible; breaking CLI or `.ctrace` schema changes require an explicit migration note in [`CHANGELOG.md`](../CHANGELOG.md).
 - Legacy v0.1.0 cassettes (omitting `safety_critical_hash`, containing `response_status: null`, or storing SSE v1 `chunks`) remain readable by v1.0 loaders.
+
+## Additional provider routes (source builds)
+
+| Provider | Allowed POST target | Requirement |
+| --- | --- | --- |
+| Gemini | `/v1beta/models/{model}:generateContent` | Use the `x-goog-api-key` request header, never query credentials |
+| Gemini SSE | `/v1beta/models/{model}:streamGenerateContent?alt=sse` | Only this exact query is accepted |
+| Ollama | `/api/chat`, `/api/generate` | Explicit JSON `"stream":false` required. NDJSON is unsupported |
+
+Use a separate process, upstream and cassette per provider. For example, start a local Ollama recording with:
+
+```sh
+chronostrace replay --mode record --upstream http://127.0.0.1:11434 --cassette local.ctrace
+```
+
+In another terminal, replace the model with one available locally and run:
+
+```sh
+curl -sS http://127.0.0.1:8787/api/chat -H 'Content-Type: application/json' \
+  -d '{"model":"local","stream":false,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Stop recording with Ctrl+C. Run `chronostrace replay --cassette local.ctrace` and repeat the same request offline. For Gemini use the base URL `https://generativelanguage.googleapis.com` during recording. Only use trusted upstreams and disposable test credentials. Additional query parameters are rejected.
+
+The provider envelope records the route and scrubbed body for exact comparison. The upstream receives the original body. The top-level key `_chronostrace_body` is reserved by the proxy. Existing OpenAI-compatible endpoints keep their original matching behavior for text edits. These adapters are tested with local fixtures. Model quality, live provider availability and SDK-specific authentication flows are outside those tests.

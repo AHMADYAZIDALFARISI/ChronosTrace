@@ -51,7 +51,8 @@ def resolve_chronostrace_binary() -> str:
     bin_name = "chronostrace.exe" if os.name == "nt" else "chronostrace"
 
     # Prefer the binary bundled into the active Python environment by maturin.
-    exe_dir = Path(sys.executable).resolve().parent
+    # Resolving the interpreter symlink would leave the active virtualenv.
+    exe_dir = Path(sys.executable).absolute().parent
     for candidate in (
         exe_dir / bin_name,
         exe_dir / "Scripts" / bin_name,
