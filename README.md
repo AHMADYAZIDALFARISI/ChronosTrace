@@ -66,6 +66,8 @@ flowchart LR
 
 ## Installation & Distribution
 
+The checks, suite viewers and provider routes in this source tree target **0.3.0**. The 0.2.0 download examples below are for the previous stable release. Build all components from the same revision to use new commands.
+
 Official prebuilt artifacts are published on **[GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases)** with `SHA256SUMS`, a CycloneDX SBOM (`chronostrace-sbom.cdx.json`), and SLSA build provenance attestations:
 
 - **Prebuilt CLI Binary (Linux `x86_64`/`aarch64` static `musl`, macOS `x86_64`/`arm64`, Windows `x86_64`):**
