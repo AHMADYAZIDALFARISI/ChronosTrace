@@ -3,6 +3,7 @@
 
 pub mod http_record;
 pub mod mcp_stdio;
+mod providers;
 
 use axum::{
     body::Body,
@@ -321,7 +322,7 @@ pub fn build_router_with_options(
             ),
         );
     }
-    router
+    providers::routes(router, enforce_loopback_host)
         .layer(DefaultBodyLimit::max(MAX_PROXY_REQUEST_BYTES))
         .with_state(state)
 }
@@ -381,7 +382,15 @@ async fn dispatch(
     payload: Value,
 ) -> Response {
     let session = session_key(&headers);
-    let forwarded_headers = collect_forwardable_headers(&headers);
+    if !providers::native(path) && payload.get("_chronostrace_body").is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut forwarded_headers = collect_forwardable_headers(&headers);
+    if path.starts_with("/v1beta/models/") {
+        if let Some(key) = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()) {
+            forwarded_headers.push(("x-goog-api-key".to_owned(), key.to_owned()));
+        }
+    }
     let (is_record, session_mutex) = {
         let guard = lock_unpoisoned(&state);
         (
@@ -406,7 +415,12 @@ async fn dispatch(
         )
         .await
     } else {
-        process_interaction(state, kind, session, payload).await
+        let request = if providers::native(path) {
+            providers::envelope(path, payload)
+        } else {
+            payload
+        };
+        process_interaction(state, kind, session, request).await
     }
 }
 
@@ -687,6 +701,8 @@ pub async fn record_interaction(
         let guard = lock_unpoisoned(&state);
         let to_store = if kind == InteractionKind::McpToolCall {
             strip_jsonrpc_id(&raw_request)
+        } else if providers::native(path) {
+            providers::envelope(path, raw_request.clone())
         } else {
             raw_request.clone()
         };

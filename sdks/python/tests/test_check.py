@@ -14,3 +14,26 @@ def test_regression_check(tmp_path):
         check_cassettes(base, candidate, max_total_increase_ms=-1)
     with pytest.raises(RuntimeError):
         check_cassettes(base, tmp_path / "missing")
+
+
+def test_multi_agent_suite(tmp_path, monkeypatch, capsys):
+    from pytest_chronostrace.studio import compare, terminal
+    from shutil import copyfile
+    from json import dumps
+
+    source = Path(__file__).resolve().parents[3] / "tests/fixtures/valid_llm_mcp_workflow.ctrace"
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        (folder / "agent").mkdir(parents=True)
+        for i in range(2):
+            copyfile(source, folder / "agent" / f"{i}.ctrace")
+    assert compare(a, b, workers=2)["passed"]
+    (b / "agent/0.ctrace").rename(b / "agent/2.ctrace")
+    report = compare(a, b, workers=2)
+    assert not report["passed"]
+    assert [c["state"] for c in report["cases"]] == ["missing", "compared", "added"]
+    assert "agent" not in dumps(report)
+    keys = iter(["f", "q"])
+    monkeypatch.setattr("builtins.input", lambda _: next(keys))
+    terminal(report)
+    assert "2 cases" in capsys.readouterr().out

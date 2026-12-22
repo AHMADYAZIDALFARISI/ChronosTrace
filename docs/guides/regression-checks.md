@@ -44,3 +44,19 @@ if (!result.passed) throw new Error(JSON.stringify(result));
 Both synchronous wrappers use the same native policy and a 120-second timeout. They return failed verdicts and throw on execution errors. Set CHRONOSTRACE_BIN_PATH to an absolute path for local development.
 
 For an n8n workflow, run the CLI on a trusted worker with fixed input paths. Send only the parsed JSON report to an IF node testing the boolean `passed`. Route missing reports to an operational error branch. Keep model credentials and recordings off the webhook. This recipe requires no third-party community node.
+
+## Multi-agent suites and local viewers
+
+Use the Python SDK from this revision with Python 3.10+ and the matching CLI on PATH. For a source checkout, run from the repository root:
+
+```sh
+export CHRONOSTRACE_BIN_PATH="$PWD/target/debug/chronostrace"
+export PYTHONPATH="$PWD/sdks/python"
+python -m pytest_chronostrace.studio baseline/ candidate/ --workers 2 --strict
+python -m pytest_chronostrace.studio baseline/ candidate/ --view terminal
+python -m pytest_chronostrace.studio --view desktop
+```
+
+Store each agent session as a separate file under a stable relative name such as `support/refund.ctrace` in both folders. Compare only trusted local directories. Use immutable snapshots when gathering files from distributed workers. Process one pair by default or up to four in parallel. Every added or missing file blocks the suite. The JSON result numbers cases by the sorted union of relative paths and excludes filenames. Use a single pair for a detailed CLI report. This checks recorded behavior per agent, without reconstructing cross-machine event ordering.
+
+Use N/P to page, F to filter failures and Q to exit the terminal viewer. Desktop mode requires Tk and a graphical display. Select both paths in the window. Desktop is for manual inspection. Use JSON mode for automation and process exit codes.

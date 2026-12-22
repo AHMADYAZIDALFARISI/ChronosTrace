@@ -21,6 +21,8 @@ cargo run --locked -p chronostrace-cli -- check tests/fixtures/valid_llm_mcp_wor
 
 Use `--format html > report.html` for a self-contained offline report or `--format json` for CI. [Try a failing MCP example and the Python and TypeScript integrations](docs/guides/regression-checks.md).
 
+[Compare multi-agent folders in the terminal or desktop viewer](docs/guides/regression-checks.md#multi-agent-suites-and-local-viewers).
+
 ## What ChronosTrace Is (and Is Not)
 
 - **Is:** A deterministic replay proxy, MCP `stdio`/HTTP interceptor, DAG trajectory differ, seeded chaos injector, and best-effort secret scrubber for testing LLM/MCP applications offline.
@@ -111,6 +113,8 @@ cargo build --release --package chronostrace-cli
 ```
 
 ### 3. Record and Replay an HTTP LLM Endpoint
+
+See the [Gemini and Ollama routes](docs/compatibility.md#additional-provider-routes-source-builds) for header authentication, endpoint restrictions, and a local recording example.
 
 ```bash
 # Record against a local or upstream OpenAI/Anthropic-compatible server (Ctrl+C writes atomically)

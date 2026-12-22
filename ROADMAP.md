@@ -18,7 +18,7 @@ This roadmap reflects the real engineering state of ChronosTrace without fabrica
 2. **Nightly Continuous Fuzzing:**
    - Wire `fuzz/` (`fuzz_cassette_yaml`, `fuzz_sse_parser`, `fuzz_scrubber`) into scheduled GitHub Actions Linux nightly fuzzing with regression corpus archiving.
 3. **Extended Provider & MCP Coverage:**
-   - Optional Google Gemini REST endpoint (`/v1beta/models/*:generateContent` / `:streamGenerateContent`) record/replay adapter if demand warrants.
+   - Expand the Gemini and Ollama adapters with opt-in live compatibility tests and Ollama NDJSON coverage.
    - MCP Streamable HTTP SSE (`text/event-stream` responses from `/mcp`) session-header propagation tests.
 
 ## Long-Term Considerations
