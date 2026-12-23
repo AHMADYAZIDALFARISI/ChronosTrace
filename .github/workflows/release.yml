@@ -48,9 +48,9 @@ jobs:
             bin_name: chronostrace
             npm_dir: cli-linux-arm64-musl
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             use_zigbuild: false
-            can_smoke_test: false
+            can_smoke_test: true
             archive_ext: tar.gz
             bin_name: chronostrace
             npm_dir: cli-darwin-x64
@@ -116,7 +116,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
         run: |
@@ -133,7 +133,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
         run: |
@@ -248,7 +248,7 @@ jobs:
           - os: ubuntu-latest
             target: aarch64
             manylinux: "2_28"
-          - os: macos-15
+          - os: macos-15-intel
             target: x86_64
             manylinux: ""
           - os: macos-15
@@ -371,7 +371,7 @@ jobs:
       - name: Stage platform packages and sync root optionalDependencies versions
         working-directory: sdks/typescript
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
           if [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
             CLEAN_VERSION="${RELEASE_TAG#v}"
