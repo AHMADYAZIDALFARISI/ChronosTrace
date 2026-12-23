@@ -1,4 +1,6 @@
 mod diff_render;
+mod gate;
+mod workflow;
 
 use chronostrace_chaos::{ChaosEngine, ChaosProfile, FaultKind};
 use chronostrace_core::diff::{diff_cassettes, TrajectoryDiffReport};
@@ -95,10 +97,10 @@ struct RedactArgs {
 
 fn parse_redact_patterns(args: &RedactArgs) -> Result<Vec<regex::Regex>, String> {
     let mut out = Vec::new();
-    for pattern in &args.redact_regex {
+    for (index, pattern) in args.redact_regex.iter().enumerate() {
         out.push(
             regex::Regex::new(pattern)
-                .map_err(|e| format!("invalid --redact-regex {pattern:?}: {e}"))?,
+                .map_err(|_| format!("CT204 invalid --redact-regex at index {index}"))?,
         );
     }
     Ok(out)
@@ -184,6 +186,17 @@ enum DiffFormatArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect a payload-free timeline and parent links offline.
+    Timeline(workflow::Timeline),
+    /// Create an independent replay branch without overwriting existing files.
+    Fork(workflow::Fork),
+    /// Check this binary and optionally validate a recording.
+    Doctor {
+        #[arg(long)]
+        cassette: Option<PathBuf>,
+    },
+    /// Compare two recordings against offline regression budgets.
+    Gate(gate::Args),
     /// Start deterministic offline HTTP replay proxy (or live HTTP recorder) for LLM & MCP calls
     Replay {
         #[arg(short, long)]
@@ -324,6 +337,10 @@ async fn main() -> ExitCode {
 
 async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
+        Commands::Timeline(args) => workflow::timeline(args),
+        Commands::Fork(args) => workflow::fork(args),
+        Commands::Doctor { cassette } => workflow::doctor(cassette),
+        Commands::Gate(args) => gate::run(args),
         Commands::Replay {
             cassette,
             bind,
@@ -497,11 +514,20 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             require_scrubbed,
             redact,
         } => {
-            let loaded = Cassette::load_from_file(&cassette)?;
+            let loaded = Cassette::load_from_file(&cassette).map_err(|error| {
+                use chronostrace_core::TraceError;
+                // Parser and validation messages may contain untrusted identifiers.
+                match error {
+                    TraceError::Io(_) => "CT201 cannot read cassette; check path and permissions",
+                    TraceError::Yaml(_) | TraceError::Json(_) => {
+                        "CT202 malformed cassette; check syntax and field types"
+                    }
+                    _ => "CT203 invalid cassette; check version, DAG links and request hashes",
+                }
+            })?;
             let scrubber = build_scrubber(&redact).map_err(|e| format!("redact config: {e}"))?;
             println!(
-                "Verified cassette '{}' (v{}): {} DAG nodes, threshold >= {:.2}, scrub metadata flag={}",
-                loaded.cassette_id,
+                "Verified cassette (v{}): {} DAG nodes, threshold >= {:.2}, scrub metadata flag={}",
                 loaded.version,
                 loaded.nodes.len(),
                 loaded.metadata.similarity_threshold,
@@ -510,8 +536,7 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if !loaded.metadata.scrubbed {
                 if require_scrubbed {
                     eprintln!(
-                        "Error: cassette '{}' has metadata.scrubbed=false (--require-scrubbed enabled).",
-                        loaded.cassette_id
+                        "Error: cassette has metadata.scrubbed=false (--require-scrubbed enabled)."
                     );
                     return Ok(ExitCode::from(2));
                 }
@@ -541,7 +566,19 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
 
-            for node in &loaded.nodes {
+            for (name, value) in [
+                ("created_at", &loaded.metadata.created_at),
+                (
+                    "scrubber_policy_version",
+                    &loaded.metadata.scrubber_policy_version,
+                ),
+            ] {
+                if scrubber.scrub_str(value) != *value {
+                    flagged.push((format!("metadata.{name}"), 1));
+                    total_hits += 1;
+                }
+            }
+            for (index, node) in loaded.nodes.iter().enumerate() {
                 let mut node_hits = 0usize;
 
                 // Node identifier
@@ -588,6 +625,9 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 // Recorded response headers (both header names and values) (SEC-006)
                 if let Some(ref headers) = node.response_headers {
                     for (name, value) in headers {
+                        if scrubber.scrub_str(name) != *name {
+                            node_hits += 1;
+                        }
                         let before = scrubber.total_redactions();
                         if is_sensitive_key(name) && value != "[REDACTED_SENSITIVE_FIELD]" {
                             node_hits += 1;
@@ -603,7 +643,7 @@ async fn execute_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
                 if node_hits > 0 {
                     total_hits += node_hits;
-                    flagged.push((node.node_id.clone(), node_hits));
+                    flagged.push((format!("nodes[{index}]"), node_hits));
                 }
             }
 

@@ -11,6 +11,10 @@
 
 ChronosTrace records multi-turn LLM completions (JSON and SSE streams) and MCP JSON-RPC 2.0 interactions into content-addressed, schema-validated `.ctrace` cassettes, then replays them deterministically offline in CI. It is implemented in pure-Rust crates (`rustls`, zero OpenSSL dependency) with thin Python (`pytest-chronostrace`) and TypeScript (`@chronostrace/test`) test harnesses.
 
+[Explore a timeline and branch a replay](docs/guides/offline-lab.md) · [Panduan Indonesia](docs/id/quickstart.md)
+
+**New in source** · [Check trajectory, latency and token budgets offline](docs/guides/regression-gates.md). Run the same check from Rust CLI, pytest or Vitest and export JSON, JUnit or a local HTML report.
+
 ## What ChronosTrace Is (and Is Not)
 
 - **Is:** A deterministic replay proxy, MCP `stdio`/HTTP interceptor, DAG trajectory differ, seeded chaos injector, and best-effort secret scrubber for testing LLM/MCP applications offline.
@@ -20,7 +24,7 @@ ChronosTrace records multi-turn LLM completions (JSON and SSE streams) and MCP J
 
 ```mermaid
 flowchart LR
-    Test["Test Suite (pytest / Vitest / CLI)"] -->|HTTP POST /v1/* or /mcp*| Proxy["chronostrace-proxy (Axum + rustls)"]
+    Test["Test Suite (pytest / Vitest / CLI)"] -->|HTTP POST /v1/*, /api/* or /mcp*| Proxy["chronostrace-proxy (Axum + rustls)"]
     Test -->|JSON-RPC 2.0 stdio| McpWrap["chronostrace mcp-wrap"]
 
     subgraph Engine["ChronosTrace Core Engine"]
@@ -42,7 +46,7 @@ flowchart LR
 
 ## Key Capabilities
 
-1. **Deterministic Offline Replay:** Replay recorded OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and MCP (`/mcp`, `/mcp/call`, and `stdio`) workflows without live API keys or network access.
+1. **Deterministic Offline Replay:** Replay recorded OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), Ollama (non-streaming JSON), and MCP (`/mcp`, `/mcp/call`, and `stdio`) workflows without live API keys or network access.
 2. **Three-Tier Safety-Aware Matching:**
    - **Tier 1 (Exact):** Canonical JSON (exact 64-bit integer preservation, recursive key sort) + SHA-256 match at the active DAG parent.
    - **Tier 2 (Structural & Safety):** Strict exact match on `InteractionKind`, tool schema/method (`structural_tool_hash`), and all safety-critical values (`safety_critical_hash`: amounts, IDs, booleans, URLs, emails, paths, SQL clauses, currencies). For `McpToolCall`, any tool argument mutation fails closed.
@@ -191,7 +195,7 @@ See [`docs/compatibility.md`](./docs/compatibility.md) for full details.
 - **Loopback-only by default:** `chronostrace replay` refuses non-loopback `--bind` addresses unless `--allow-non-loopback` is explicitly supplied, and enforces loopback `Host`-header validation to mitigate DNS rebinding.
 - **SSRF guards in record mode:** `--upstream` blocks cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`), embedded credentials, query strings, and redirects.
 - **Best-effort scrubbing only:** Regex and Shannon-entropy scrubbing **cannot guarantee 100% detection** of short, low-entropy, split, or custom-encoded secrets. Always record with disposable test credentials and review cassettes (including `verify --require-scrubbed --rescan`) before committing.
-- **Unsupported HTTP endpoints:** Only POST to `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/mcp/call`, and `/mcp` are supported. GET streams, WebSockets, multipart file uploads, and batch APIs are out of scope.
+- **Unsupported HTTP endpoints:** Only POST to `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/api/chat` and `/api/generate` (Ollama JSON with `stream: false`), `/mcp/call`, and `/mcp` are supported. GET streams, WebSockets, multipart file uploads, and batch APIs are out of scope.
 - **Security reporting:** See [`SECURITY.md`](./SECURITY.md) and [`SECURITY_THREAT_MODEL.md`](./SECURITY_THREAT_MODEL.md).
 
 ## Documentation Index

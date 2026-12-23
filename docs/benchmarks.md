@@ -69,3 +69,22 @@ cargo test --release -p chronostrace-core --test benchmark_suite -- --nocapture
 cargo test --release -p chronostrace-scrub --test bench_scrub -- --nocapture
 cargo test --release -p chronostrace-proxy --test adversarial_and_perf -- --nocapture
 ```
+
+## Linux cloud sample for the offline workflow changes
+
+One Linux x86_64 run on a shared Intel Xeon Platinum 8573C host with a four-CPU
+quota and stable Rust 1.100.1. The benchmark ran serially with a release build,
+threshold 0.80 and 100 warmup iterations. These are core operation timings.
+Host contention and sample size affect the tail. Do not infer an improvement
+from the separate Windows run.
+
+```sh
+cargo test --locked --release -p chronostrace-core --test benchmark_suite -- --test-threads=1 --nocapture
+```
+
+| Nodes | Samples | Exact p50 µs | Exact p95 µs | Fuzzy p50 µs | Fuzzy p95 µs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 1000 | 2.09 | 3.46 | 17.53 | 57.78 |
+| 100 | 1000 | 2.46 | 3.21 | 18.89 | 53.86 |
+| 1000 | 1000 | 5.64 | 8.83 | 33.10 | 114.66 |
+| 10000 | 500 | 141.03 | 433.42 | 422.26 | 915.31 |

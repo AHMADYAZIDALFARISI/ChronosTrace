@@ -2,6 +2,8 @@
 
 This roadmap reflects the real engineering state of ChronosTrace without fabricated release dates or speculative enterprise promises.
 
+See the [50 product decisions and acceptance checks](docs/upgrade.md) for planned work and verification gaps.
+
 ## Completed (v0.1.0 + Current Hardening Initiative)
 
 - **Core Deterministic Engine (`chronostrace-core`):** 3-tier safety-aware matching, exact 64-bit canonical JSON hashing, DAG cycle/integrity validation, atomic `O_EXCL` / `0o600` cassette writes, topological O(N) trajectory diffing with HTTP status/header comparison and forged-hash resistance.
