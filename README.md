@@ -13,7 +13,7 @@ ChronosTrace records multi-turn LLM completions (JSON and SSE streams) and MCP J
 
 [Explore a timeline and branch a replay](docs/guides/offline-lab.md) · [Panduan Indonesia](docs/id/quickstart.md)
 
-**New in source** · [Check trajectory, latency and token budgets offline](docs/guides/regression-gates.md). Run the same check from Rust CLI, pytest or Vitest and export JSON, JUnit or a local HTML report.
+**New in [v0.3.0](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/tag/v0.3.0)** · [Check trajectory, latency and token budgets offline](docs/guides/regression-gates.md). Run the same check from Rust CLI, pytest or Vitest and export JSON, JUnit or a local HTML report.
 
 ## What ChronosTrace Is (and Is Not)
 
@@ -65,13 +65,13 @@ Official prebuilt artifacts are published on **[GitHub Releases](https://github.
 - **Python `pytest` Plugin (includes bundled native CLI binary):**
   Install the platform wheel directly from [GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/latest), for example on Linux `x86_64`:
   ```bash
-  pip install https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/download/v0.2.0/pytest_chronostrace-0.2.0-py3-none-manylinux_2_28_x86_64.whl
+  pip install https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/download/v0.3.0/pytest_chronostrace-0.3.0-py3-none-manylinux_2_28_x86_64.whl
   chronostrace --version
   ```
 - **TypeScript SDK (`@chronostrace/test`):**
   Install the verified ESM+CJS tarball from [GitHub Releases](https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/latest) (with the `chronostrace` CLI binary on `PATH` or via `CHRONOSTRACE_BIN_PATH`):
   ```bash
-  npm install --save-dev https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/download/v0.2.0/chronostrace-test-0.2.0.tgz
+  npm install --save-dev https://github.com/AHMADYAZIDALFARISI/ChronosTrace/releases/download/v0.3.0/chronostrace-test-0.3.0.tgz
   ```
 - **Build from Source:** Requires Rust **1.88+** (see Quick Start below).
 
