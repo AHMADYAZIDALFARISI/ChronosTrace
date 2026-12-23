@@ -822,3 +822,63 @@ export class CassetteBuilder {
     return resolved;
   }
 }
+
+export interface GateOptions {
+  maxLatencyMs?: number;
+  maxIncreaseMs?: number;
+  maxTokens?: number;
+  microUsdPerToken?: number;
+  maxCostMicroUsd?: number;
+  strict?: boolean;
+}
+
+export interface GateReport {
+  schema_version: 1;
+  passed: boolean;
+  failures: string[];
+  baseline_ms: number;
+  candidate_ms: number;
+  baseline_tokens: number | null;
+  candidate_tokens: number | null;
+  estimated_micro_usd: number | null;
+  steps: Array<{
+    index: number;
+    transport: string;
+    change: string;
+    reason: string | null;
+    baseline_ms: number | null;
+    candidate_ms: number | null;
+  }>;
+}
+
+/** Policy failures return a report. Invalid input and process errors throw. */
+export function gateCassettes(baseline: string, candidate: string, options: GateOptions = {}): GateReport {
+  const args = ["gate", "--baseline", path.resolve(baseline), "--candidate", path.resolve(candidate)];
+  for (const [flag, value] of [
+    ["--max-latency-ms", options.maxLatencyMs],
+    ["--max-increase-ms", options.maxIncreaseMs],
+    ["--max-tokens", options.maxTokens],
+    ["--micro-usd-per-token", options.microUsdPerToken],
+    ["--max-cost-micro-usd", options.maxCostMicroUsd],
+  ] as const) {
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(flag);
+    args.push(flag, String(value));
+  }
+  if (options.strict) args.push("--strict");
+  const result = spawnSync(resolveChronosTraceBinary(), args, {
+    encoding: "utf-8", maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error) throw result.error;
+  if ((result.status !== 0 && result.status !== 2) || !result.stdout.trim()) {
+    throw new Error(`chronostrace gate failed: ${result.stderr}`);
+  }
+  const report: GateReport = JSON.parse(result.stdout, (_, value) => {
+    if (typeof value === "number" && !Number.isSafeInteger(value)) throw new RangeError("Unsafe gate metric");
+    return value;
+  });
+  if (report.schema_version !== 1 || report.passed !== (result.status === 0)) {
+    throw new Error("Unexpected gate report");
+  }
+  return report;
+}

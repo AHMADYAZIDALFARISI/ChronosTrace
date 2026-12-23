@@ -23,7 +23,7 @@
 
 ## Supported HTTP & MCP Protocol Surfaces
 
-- **HTTP POST Routes:** `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/mcp/call`, `/mcp`.
+- **HTTP POST Routes:** `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/api/chat` and `/api/generate` (Ollama JSON with `stream: false`), `/mcp/call`, `/mcp`.
 - **HTTP Content Types:** `application/json` (and `+json` structured suffixes), `text/event-stream` (SSE recording & replay), plain-text non-2xx error bodies, and empty `202`/`204` MCP acknowledgements.
 - **MCP `stdio`:** JSON-RPC 2.0 single requests, notifications, batch arrays, and out-of-order server responses over newline-delimited `stdin`/`stdout`.
 - **Unsupported Surfaces:** GET SSE endpoints, WebSockets, multipart file uploads, OpenAI Batch APIs, and HTTP/3.

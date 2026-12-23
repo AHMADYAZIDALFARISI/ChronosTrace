@@ -6,6 +6,10 @@ Single executable binary built from `crates/chronostrace-cli`.
 Usage: chronostrace <COMMAND>
 
 Commands:
+  timeline  Inspect a payload-free timeline and parent links offline
+  fork      Create an independent replay branch without overwriting existing files
+  doctor    Check this binary and optionally validate a recording
+  gate      Compare two recordings against offline regression budgets
   replay    Start deterministic offline HTTP replay proxy (or live HTTP recorder) for LLM & MCP calls
   mcp-wrap  Wrap an MCP stdio server for recording, offline replay, or chaos injection
   diff      Compare two .ctrace cassettes and detect trajectory regressions
@@ -19,9 +23,15 @@ Options:
 
 ---
 
+## Local inspection and regression tests
+
+See the [offline lab](../guides/offline-lab.md) for doctor, timeline, fork and
+the read-only MCP companion. The [gate reference](../guides/regression-gates.md)
+covers budgets, JSON and JUnit output, exit status and SDK examples.
+
 ## `chronostrace replay`
 
-Starts the HTTP replay/record proxy serving POST routes `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/mcp/call`, and `/mcp`.
+Starts the HTTP replay/record proxy serving POST routes `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/api/chat` and `/api/generate` (Ollama JSON with `stream: false`), `/mcp/call`, and `/mcp`.
 
 | Flag | Default | Description |
 | --- | --- | --- |

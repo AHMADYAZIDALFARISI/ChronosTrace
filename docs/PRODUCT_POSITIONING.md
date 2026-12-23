@@ -27,3 +27,16 @@ Choose ChronosTrace when you are testing LLM agents or MCP-backed workflows in C
 - Replacing agent frameworks (LangGraph, CrewAI, AutoGen, custom orchestration).
 - Serving as a production internet-facing LLM gateway or rate limiter.
 - Replacing online model quality evaluation or human review.
+
+## Source checks for the offline workflow
+
+| Public source snapshot | Documented workflow | What to compare in a pilot |
+| --- | --- | --- |
+| [VCR.py](https://github.com/kevin1024/vcrpy/tree/e2e034f937d99499b53de083b8b1734be1d1b221) | HTTP replay without a second network request | Setup time for a Python-only fixture versus a mixed HTTP/stdio agent |
+| [Promptfoo](https://github.com/promptfoo/promptfoo/tree/f0e8db3c64ac136f1aef3ac3c6d70a8d0d240eb8) | Automated prompt and model evaluations | Separate answer-quality scores from changes to tool arguments |
+| [LangSmith Python](https://github.com/langchain-ai/langsmith-python/tree/703f87058c12148ddfd22629797ddceaa667afdf) | Nested tracing of LLM calls | Time to diagnose a failure and reproduce it without provider access |
+
+These are documentation observations. No head-to-head performance or adoption study
+has been conducted. For a pilot, give each participant an approved synthetic baseline
+and a mutated candidate. Record time to first passing replay, correct identification
+of the changed step, false alarms and whether they can reproduce the failure offline.

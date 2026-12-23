@@ -279,6 +279,8 @@ const HTTP_ROUTES: &[(&str, InteractionKind)] = &[
     ("/v1/chat/completions", InteractionKind::LlmCompletion),
     ("/v1/messages", InteractionKind::LlmCompletion),
     ("/v1/responses", InteractionKind::LlmCompletion),
+    ("/api/chat", InteractionKind::LlmCompletion),
+    ("/api/generate", InteractionKind::LlmCompletion),
     ("/mcp/call", InteractionKind::McpToolCall),
     ("/mcp", InteractionKind::McpToolCall),
 ];
@@ -373,6 +375,20 @@ fn session_key(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+// Ollama defaults to NDJSON. Require a single JSON response and bind the
+// recorded request to a route without forwarding the envelope upstream.
+fn ollama(path: &str) -> bool {
+    matches!(path, "/api/chat" | "/api/generate")
+}
+
+fn replay_payload(path: &str, body: Value) -> Value {
+    if ollama(path) {
+        json!({"endpoint":path,"body":body})
+    } else {
+        body
+    }
+}
+
 async fn dispatch(
     state: Arc<Mutex<ProxyState>>,
     kind: InteractionKind,
@@ -380,6 +396,9 @@ async fn dispatch(
     headers: HeaderMap,
     payload: Value,
 ) -> Response {
+    if ollama(path) && payload.get("stream").and_then(Value::as_bool) != Some(false) {
+        return (StatusCode::BAD_REQUEST,Json(json!({"error":"CHRONOSTRACE_STREAM_UNSUPPORTED","message":"Ollama requires stream: false"}))).into_response();
+    }
     let session = session_key(&headers);
     let forwarded_headers = collect_forwardable_headers(&headers);
     let (is_record, session_mutex) = {
@@ -406,7 +425,7 @@ async fn dispatch(
         )
         .await
     } else {
-        process_interaction(state, kind, session, payload).await
+        process_interaction(state, kind, session, replay_payload(path, payload)).await
     }
 }
 
@@ -688,7 +707,7 @@ pub async fn record_interaction(
         let to_store = if kind == InteractionKind::McpToolCall {
             strip_jsonrpc_id(&raw_request)
         } else {
-            raw_request.clone()
+            replay_payload(path, raw_request.clone())
         };
         let scrubbed = guard.scrubber.scrub_json(&to_store);
         let parent = match &session {
@@ -1146,7 +1165,8 @@ fn record_node_and_advance(
     advance_parent_locked(&mut guard, session, node_id);
 }
 
-fn extract_features_for_kind(kind: InteractionKind, scrubbed_req: &Value) -> (String, Value) {
+/// Derive matching inputs from a normalized, scrubbed request for recording or editing.
+pub fn extract_features_for_kind(kind: InteractionKind, scrubbed_req: &Value) -> (String, Value) {
     if kind == InteractionKind::McpToolCall {
         return extract_mcp_matching_features(scrubbed_req);
     }
@@ -1248,6 +1268,16 @@ fn extract_prompt_text(req: &Value) -> String {
 }
 
 fn extract_structural_tools(req: &Value) -> Value {
+    // Native Ollama has a different tool/options schema. Require an exact
+    // body match until a provider-specific fuzzy contract is available.
+    if req
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .is_some_and(ollama)
+        && req.get("body").is_some()
+    {
+        return req.clone();
+    }
     if let Some(tools) = req.get("tools") {
         return tools.clone();
     }

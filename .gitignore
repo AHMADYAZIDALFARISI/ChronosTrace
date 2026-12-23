@@ -14,3 +14,5 @@ sdks/python/build/
 phase0_dump.txt
 *.tmp
 .DS_Store
+# Local reports, keys and private recordings
+.chronostrace/

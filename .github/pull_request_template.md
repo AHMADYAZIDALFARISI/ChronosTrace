@@ -19,7 +19,9 @@ from the repository root and confirm every command exits with code `0`:
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - [ ] `cargo test --workspace --all-features`
-- [ ] `pytest` (Python SDK, from `sdks/python`)
+- [ ] `python -m pytest -p pytest_chronostrace.plugin` (from `sdks/python`)
+- [ ] `python scripts/test_trace_lab.py` with `scripts/requirements-lab.txt`
+      installed and `CHRONOSTRACE_BIN_PATH` pointing at a freshly built CLI
 - [ ] `npm test` (TypeScript SDK, from `sdks/typescript`, with
       `npm run typecheck` passing)
 

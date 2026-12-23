@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>ChronosTrace · Timeline</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:4vw;max-width:1080px;background:#0b1323;color:#edf3ff;font:16px/1.5 system-ui}
+header,small{color:#6ce6c5;letter-spacing:.12em;font-weight:700}
+h1{font-size:clamp(2em,5vw,3em);margin:.35em 0}
+p{color:#b1c4df}button,select,input{background:#172640;color:inherit;border:1px solid #425673;padding:.65em;font:inherit;border-radius:.55em}
+button{cursor:pointer}button:hover,button[aria-current=true]{border-color:#6ce6c5;background:#13423e}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid #ffcd74}
+section{display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;margin-top:2rem}
+article{background:#111e34;border-radius:1rem;padding:1.3rem;align-self:start}
+nav{display:flex;flex-wrap:wrap;gap:.5em;margin:1em 0}
+#list button{width:100%;text-align:left;margin:.25em 0}
+#list span{float:right;color:#9eddd6}
+meter{display:block;width:100%;height:.5em;margin-top:.45em}
+code{display:block;overflow-wrap:anywhere;padding:1em;background:#091425;border-radius:.6em}
+@media(max-width:720px){section{grid-template-columns:1fr}article{grid-row:1}}
+</style>
+<body><header>CHRONOSTRACE / OFFLINE</header>
+<h1>Execution timeline</h1><p id="stats"></p>
+<label>Show <select id="filter"><option>All steps</option><option>Errors</option><option>LLM</option><option>Tools</option></select></label>
+<label>Go to step <input type="number" min="0" id="jump" style="width:7em"></label>
+<section><div><div id="list"></div><nav><button id="prev">Previous page</button><button id="next">Next page</button></nav></div>
+<article aria-live="polite" id="detail"></article></section>
+<script>
+const rows=<!--ROWS-->;
+const get=id=>document.getElementById(id);
+const children=rows.map(()=>[]);
+let peak=1, total=0n, page=0, selected=0, view=rows;
+const failed=r=>r.rpc_error || r.status>=400;
+for(const r of rows){
+ if(r.parent!==null)children[r.parent].push(r.index);
+ peak=Math.max(peak,Number(r.ms));total+=BigInt(r.ms);
+}
+get('stats').textContent=rows.length+' steps · '+total+' ms summed latency · '+rows.filter(failed).length+' errors';
+get('jump').max=rows.length-1;
+function el(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
+function link(i,label){
+ const b=el('button',label);
+ b.onclick=()=>{get('filter').selectedIndex=0;view=rows;select(i)};
+ return b;
+}
+function select(i){
+ selected=i;page=Math.floor(Math.max(0,view.findIndex(r=>r.index===i))/10);paint();
+}
+function paint(){
+ const d=get('detail'),l=get('list');l.replaceChildren();d.replaceChildren();
+ get('prev').disabled=page===0;get('next').disabled=(page+1)*10>=view.length;
+ for(const r of view.slice(page*10,page*10+10)){
+  const b=el('button','#'+r.index+'  '+r.kind+(failed(r)?' · Error':''));
+  b.onclick=()=>select(r.index);b.setAttribute('aria-current',String(r.index===selected));
+  const bar=el('meter','');bar.max=peak;bar.value=Number(r.ms);bar.setAttribute('aria-label','Recorded latency in ms');
+  b.append(el('span',r.ms+' ms'),bar);l.append(b);
+ }
+ const r=rows[selected];
+ if(!r){d.textContent='No matching steps';return}
+ get('jump').value=selected;
+ d.append(el('small','CHECKPOINT / '+selected),el('h2',r.kind),el('p',r.ms+' ms · HTTP '+(r.status??'—')+(r.rpc_error?' · Response error':'')));
+ const nav=el('nav','');
+ if(r.parent!==null)nav.append(link(r.parent,'↑ Parent #'+r.parent));
+ else nav.append(el('p','Root step'));
+ for(const i of children[selected].slice(0,12))nav.append(link(i,'↓ #'+i));
+ if(children[selected].length>12){
+  const pick=el('select','');pick.setAttribute('aria-label','Other children');pick.append(el('option','More children'));
+  for(const i of children[selected].slice(12))pick.append(el('option',String(i)));
+  pick.onchange=()=>{if(pick.selectedIndex)link(Number(pick.value),'').click()};nav.append(pick);
+ }
+ d.append(nav,el('small','REPLAY FROM HERE'),el('p','Replace input.ctrace with your original file. Use a fresh output path.'),
+ el('code','chronostrace fork --cassette input.ctrace --step '+selected+' --scope subtree --output branch.ctrace'),
+ el('p','For HTTP recordings'),el('code','chronostrace replay --cassette branch.ctrace --bind 127.0.0.1:8787'));
+}
+get('jump').onchange=e=>{const i=e.target.valueAsNumber;if(rows[i])link(i,'').click()};
+get('prev').onclick=()=>{page--;paint()};get('next').onclick=()=>{page++;paint()};
+get('filter').onchange=e=>{
+ view=rows.filter([()=>true,failed,r=>r.kind==='LlmCompletion',r=>r.kind!=='LlmCompletion'][e.target.selectedIndex]);
+ select(view[0]?.index);
+};
+paint();
+</script></body></html>

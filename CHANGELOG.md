@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- Offline timeline, checkpoint forks, local CLI diagnostics and non-streaming Ollama chat and generate routes.
+- Python source tools for regression generation, incident extraction, batch profiles, Prometheus output, read-only MCP analysis and compressed SQLite backups with optional Fernet encryption.
+- Offline regression budgets via `gate`, Python `gate_cassettes` and TypeScript `gateCassettes`. Export JSON, JUnit or standalone HTML.
+
+### Security
+- Require serde_json 1.0.157 or later for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- `verify` now uses zero-based node positions and categorized load errors to avoid printing sensitive cassette and node identifiers. Update any scripts parsing human-readable output.
+
 ## [0.2.0] - 2026-11-30
 
 ### Security

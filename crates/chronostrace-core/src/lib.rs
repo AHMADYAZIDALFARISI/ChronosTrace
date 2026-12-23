@@ -268,8 +268,17 @@ impl Cassette {
     /// concurrent same-process temp-file collisions, syncs to disk, and renames
     /// atomically. Refuses to overwrite an existing symlink at `path`.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), TraceError> {
+        self.persist(path.as_ref(), false)
+    }
+
+    /// Atomically publish a new cassette without replacing any existing file.
+    /// Requires hard-link support in the output directory.
+    pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), TraceError> {
+        self.persist(path.as_ref(), true)
+    }
+
+    fn persist(&self, target_path: &Path, exclusive: bool) -> Result<(), TraceError> {
         self.validate_dag()?;
-        let target_path = path.as_ref();
         if let Ok(meta) = fs::symlink_metadata(target_path) {
             if meta.file_type().is_symlink() {
                 return Err(TraceError::Io(std::io::Error::new(
@@ -288,12 +297,22 @@ impl Cassette {
         }
 
         let yaml = serde_yaml::to_string(self)?;
+        if yaml.len() as u64 > MAX_CASSETTE_FILE_BYTES {
+            return Err(TraceError::InvalidDag(
+                "Serialized cassette exceeds load limit".into(),
+            ));
+        }
         let (mut file, tmp_path) = create_unique_temp_file(target_path)?;
         let write_result = (|| -> Result<(), TraceError> {
             file.write_all(yaml.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp_path, target_path)?;
+            if exclusive {
+                fs::hard_link(&tmp_path, target_path)?;
+                fs::remove_file(&tmp_path)?;
+            } else {
+                fs::rename(&tmp_path, target_path)?;
+            }
             Ok(())
         })();
         if write_result.is_err() {
