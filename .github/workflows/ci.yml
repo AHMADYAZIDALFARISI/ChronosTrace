@@ -171,6 +171,14 @@ jobs:
           python -m pip install --upgrade pip pytest
           pytest -v -p pytest_chronostrace.plugin
 
+      - name: Exercise offline branches, native HTTP routes, archives and MCP analysis
+        if: matrix.python-version == '3.12'
+        env:
+          CHRONOSTRACE_BIN_PATH: /usr/local/bin/chronostrace
+        run: |
+          python -m pip install -r scripts/requirements-lab.txt
+          python scripts/test_trace_lab.py -v
+
   sdk-typescript-e2e:
     name: TypeScript SDK E2E (Node ${{ matrix.node-version }})
     needs: rust-test-matrix
