@@ -37,12 +37,12 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy across all workspace targets
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Build Rust API docs with warnings denied
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --locked --workspace --all-features --no-deps
 
       - name: Verify pure-Rust TLS (no OpenSSL or native-tls in dependency tree)
         run: |
@@ -86,7 +86,7 @@ jobs:
           key: msrv-1.88
 
       - name: Verify workspace compiles on MSRV 1.88
-        run: cargo check --workspace --all-targets --all-features
+        run: cargo check --locked --workspace --all-targets --all-features
 
   rust-test-matrix:
     name: Rust Workspace Tests (${{ matrix.os }})
@@ -107,14 +107,14 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Cargo workspace unit and integration tests (debug)
-        run: cargo test --workspace --all-features
+        run: cargo test --locked --workspace --all-features
 
       - name: Build release CLI binary
-        run: cargo build --release --package chronostrace-cli
+        run: cargo build --locked --release --package chronostrace-cli
 
       - name: Run release-mode workspace tests (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo test --workspace --all-features --release
+        run: cargo test --locked --workspace --all-features --release
 
       - name: Smoke-test CLI binary against valid fixture
         shell: bash
